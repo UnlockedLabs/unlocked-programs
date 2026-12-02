@@ -244,3 +244,48 @@ func TestUpdateEnrollmentsRejectsUnknownStatus(t *testing.T) {
 		})
 	}
 }
+
+// Unenrolling sets Cancelled, which the roster offers only before attendance
+// is taken. The roster can't see attendance without permission, so the
+// server refuses it too.
+func TestCancelEnrollmentRefusedAfterAttendance(t *testing.T) {
+	tests := []struct {
+		name     string
+		resident func(programsWorld) *models.User
+		want     int
+	}{
+		{"resident with attendance", func(w programsWorld) *models.User { return w.resident }, http.StatusBadRequest},
+		{"resident without attendance", func(w programsWorld) *models.User { return w.leaver }, http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, srv, lms := newRouteTest(t)
+			w := seedPrograms(t, srv.store, lms)
+			// Active classes refuse Cancelled for everyone, so use a paused one.
+			require.NoError(t, srv.store.Model(&models.ProgramClassCohort{}).Where("id = 1").Update("status", models.Paused).Error)
+			resident := tt.resident(w)
+
+			body, err := json.Marshal(map[string]any{"enrollment_status": models.EnrollmentCancelled, "user_ids": []uint{resident.ID}})
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPatch, "/api/program-classes/1/enrollments", bytes.NewReader(body))
+			req.SetPathValue("cohort_id", "1")
+			req = req.WithContext(identity.NewContext(req.Context(), w.claims(w.facAdmin)))
+			rec := httptest.NewRecorder()
+			err = srv.handleUpdateProgramClassEnrollments(rec, req, sLog{f: map[string]any{}})
+
+			want := models.EnrollmentCancelled
+			if tt.want == http.StatusOK {
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			} else {
+				svcErr, ok := err.(serviceError)
+				require.True(t, ok, "expected a serviceError, got %v", err)
+				assert.Equal(t, tt.want, svcErr.Status)
+				want = models.Enrolled
+			}
+			var stored models.ProgramClassEnrollment
+			require.NoError(t, srv.store.Where("cohort_id = 1 AND user_id = ?", resident.ID).First(&stored).Error)
+			assert.Equal(t, want, stored.EnrollmentStatus)
+		})
+	}
+}
