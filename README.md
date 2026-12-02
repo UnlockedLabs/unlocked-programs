@@ -197,7 +197,7 @@ the deploy workflow.
 
 ## Vulnerability alerts
 
-`govulncheck` runs on every PR, on every push to `main`, and on demand, against the Go
+`govulncheck` runs on every PR, on every push to `main`, every Monday, and on demand, against the Go
 version in `go.mod`. Vulnerabilities fail the check and post to #unlockedv2-alerts through
 the `SLACK_WEBHOOK_URL` secret; a run that couldn't check fails without posting. Without
 the secret, a finding shows only as a red check. To fix one, bump the module

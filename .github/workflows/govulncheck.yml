@@ -29,7 +29,7 @@ env:
   # without a root go.mod lists its go.sum files here, one per line.
   CACHE_DEPENDENCY_PATH: ""
   # Scan each module the way it is built, without a go.work that can resolve
-  # dependencies to different versions than the image ships.
+  # dependencies to different versions than the build uses.
   GOWORK: "off"
 
 jobs:
