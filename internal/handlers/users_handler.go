@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/UnlockedLabs/unlocked-contracts/features"
+	"github.com/UnlockedLabs/unlocked-contracts/permissions"
 	"github.com/UnlockedLabs/unlocked-contracts/providerplatforms"
 	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
@@ -43,7 +44,20 @@ func (srv *server) handleGetUserPrograms(w http.ResponseWriter, r *http.Request,
 		userPrograms = append(userPrograms, canvasPrograms...)
 		queryCtx.Total += int64(len(canvasPrograms))
 	}
+	if !claims.Can(permissions.Attendance, permissions.View) {
+		hideAttendance(userPrograms)
+	}
 	return writePaginatedResponse(w, http.StatusOK, userPrograms, queryCtx.IntoMeta())
+}
+
+// hideAttendance clears the attendance in a resident's program history, for
+// admins who can't view attendance.
+func hideAttendance(programs []models.ResidentProgramClassInfo) {
+	for i := range programs {
+		programs[i].PresentAttendance = 0
+		programs[i].AbsentAttendance = 0
+		programs[i].AttendancePercentage = ""
+	}
 }
 
 func (srv *server) fetchCanvasUserPrograms(userID int) []models.ResidentProgramClassInfo {
