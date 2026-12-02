@@ -1363,3 +1363,48 @@ func TestSessionAttendancePermission(t *testing.T) {
 		})
 	}
 }
+
+// A resident's program history is a list of their enrollments, so it needs
+// Enrollments. Residents see their own. The query only runs on Postgres, so a
+// request that gets past the check fails later here; only the check is tested.
+func TestResidentProgramHistoryPermission(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+
+	on := []permissions.Screen{permissions.Programs, permissions.Enrollments}
+	as := func(on []permissions.Screen, grants map[permissions.Screen]permissions.Grant) *identity.Claims {
+		c := w.claims(w.facAdmin)
+		c.EnforcedScreens, c.Permissions = on, grants
+		return c
+	}
+	sysAdmin := as(on, nil)
+	sysAdmin.Role = users.SystemAdmin
+
+	tests := []struct {
+		name    string
+		claims  *identity.Claims
+		refused bool
+	}{
+		{"Programs alone", as(on, map[permissions.Screen]permissions.Grant{permissions.Programs: {}}), true},
+		{"Enrollments", as(on, map[permissions.Screen]permissions.Grant{permissions.Enrollments: {}}), false},
+		{"Enrollments still off", as([]permissions.Screen{permissions.Programs}, map[permissions.Screen]permissions.Grant{permissions.Programs: {}}), false},
+		{"a system admin", sysAdmin, false},
+		{"the resident", w.claims(w.resident), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := call(t, ts, client, tt.claims, http.MethodGet, fmt.Sprintf("/api/program-users/%d/programs", w.resident.ID), nil)
+			require.Equal(t, tt.refused, resp.status == http.StatusForbidden, resp.body)
+		})
+	}
+}
+
+// Admins who can't view attendance get a resident's program history without
+// it.
+func TestHideAttendance(t *testing.T) {
+	programs := []models.ResidentProgramClassInfo{{
+		EnrollmentStatus: models.Enrolled, PresentAttendance: 3, AbsentAttendance: 1, AttendancePercentage: "75%",
+	}}
+	hideAttendance(programs)
+	require.Equal(t, models.ResidentProgramClassInfo{EnrollmentStatus: models.Enrolled}, programs[0])
+}

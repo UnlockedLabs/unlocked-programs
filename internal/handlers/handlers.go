@@ -106,7 +106,7 @@ func (srv *server) routes() []route {
 		{Pattern: "GET /api/program-facilities/{facilityId}/instructors", Handler: handle(srv.handleGetFacilityInstructors), Access: admin, Allow: facilityInPath("facilityId"), Features: prog, Screen: permissions.Classes, Action: permissions.View, OrScreen: permissions.Schedule},
 
 		// A user's programs and attendance
-		{Pattern: "GET /api/program-users/{id}/programs", Handler: handle(srv.handleGetUserPrograms), UserParam: "id", Allow: residentPrograms, Screen: permissions.Programs, Action: permissions.View},
+		{Pattern: "GET /api/program-users/{id}/programs", Handler: handle(srv.handleGetUserPrograms), UserParam: "id", Allow: residentPrograms, Screen: permissions.Enrollments, Action: permissions.View},
 		{Pattern: "GET /api/program-users/{id}/attendance-trend", Handler: handle(srv.handleGetUserAttendanceTrend), UserParam: "id", Screen: permissions.Attendance, Action: permissions.View},
 		{Pattern: "GET /api/program-users/{id}/attendance-export", Handler: handle(srv.handleExportResidentAttendanceCSV), Access: admin, Allow: srv.userInPath("id"), Screen: permissions.Attendance, Action: permissions.View},
 	}
