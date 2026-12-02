@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/UnlockedLabs/unlocked-contracts/identity"
+	"github.com/UnlockedLabs/unlocked-contracts/permissions"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	"github.com/teambition/rrule-go"
 )
@@ -99,11 +101,53 @@ func (srv *server) handleAddAttendanceForEvent(w http.ResponseWriter, r *http.Re
 			return err
 		}
 	}
+	if denied, err := srv.attendanceSaveDenied(claimsFrom(r), uint(eventID), userIDSlice, attendances); err != nil {
+		return newDatabaseServiceError(err)
+	} else if denied != nil {
+		log.warnf("permission denied: attendance %s", denied.Action)
+		writePermissionDenied(w, *denied)
+		return nil
+	}
 	if err := srv.WithUserContext(r).LogUserAttendance(attendances, args.Ctx, &args.UserID, class.ClassName); err != nil {
 		return newDatabaseServiceError(err)
 	}
 
 	return writeJsonResponse(w, http.StatusOK, "Attendance updated")
+}
+
+// attendanceSaveDenied is what the caller may not do in this save, if
+// anything. The save adds records and changes existing ones, so new records
+// take Attendance's Add and existing ones its Edit.
+func (srv *server) attendanceSaveDenied(claims *identity.Claims, eventID uint, userIDs []uint, attendances []models.ProgramClassEventAttendance) (*permissionDenied, error) {
+	if claims.Can(permissions.Attendance, permissions.Add) && claims.Can(permissions.Attendance, permissions.Edit) {
+		return nil, nil
+	}
+	dates := make([]string, 0, len(attendances))
+	for _, att := range attendances {
+		dates = append(dates, att.Date)
+	}
+	rows, err := srv.store.ExistingAttendance(eventID, userIDs, dates)
+	if err != nil {
+		return nil, err
+	}
+	type key struct {
+		userID uint
+		date   string
+	}
+	existing := make(map[key]bool, len(rows))
+	for _, row := range rows {
+		existing[key{row.UserID, row.Date}] = true
+	}
+	for _, att := range attendances {
+		action := permissions.Add
+		if existing[key{att.UserID, att.Date}] {
+			action = permissions.Edit
+		}
+		if !claims.Can(permissions.Attendance, action) {
+			return &permissionDenied{Screen: permissions.Attendance, Action: action}, nil
+		}
+	}
+	return nil, nil
 }
 
 func (srv *server) handleDeleteAttendee(w http.ResponseWriter, r *http.Request, log sLog) error {

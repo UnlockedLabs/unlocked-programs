@@ -5,6 +5,7 @@
       "class_time": "09:00-10:00",
       "date": "2026-01-26",
       "event_id": 1,
+      "has_attendance": false,
       "is_cancelled": false,
       "is_rescheduled": false
     },
@@ -33,6 +34,7 @@
       "class_time": "09:00-10:00",
       "date": "2026-01-19",
       "event_id": 1,
+      "has_attendance": true,
       "is_cancelled": false,
       "is_rescheduled": false
     },
@@ -41,6 +43,7 @@
       "class_time": "09:00-10:00",
       "date": "2026-01-12",
       "event_id": 1,
+      "has_attendance": false,
       "is_cancelled": true,
       "is_rescheduled": false,
       "override_id": 1
@@ -89,6 +92,7 @@
       "class_time": "09:00-10:00",
       "date": "2026-01-05",
       "event_id": 1,
+      "has_attendance": true,
       "is_cancelled": false,
       "is_rescheduled": false
     }

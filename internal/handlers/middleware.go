@@ -1,13 +1,16 @@
 package handlers
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/UnlockedLabs/unlocked-contracts/features"
 	"github.com/UnlockedLabs/unlocked-contracts/identity"
+	"github.com/UnlockedLabs/unlocked-contracts/permissions"
 	"github.com/sirupsen/logrus"
 )
 
@@ -33,6 +36,14 @@ type route struct {
 	// Features turns the route off unless every listed feature is enabled for
 	// the caller.
 	Features []features.Access
+	// Screen and Action are what the caller's groups must allow once the
+	// screen's permissions are switched on (identity.Claims.Can). Every route
+	// names both.
+	Screen permissions.Screen
+	Action permissions.Action
+	// OrScreen is a second screen whose Action allows the route too, for lists
+	// that forms on both screens use. Most routes have none.
+	OrScreen permissions.Screen
 }
 
 // accessLevel is who may call a route.
@@ -57,9 +68,9 @@ func (srv *server) newRouter(requireLogin func(http.Handler) http.Handler) http.
 	return securityHeaders(mux)
 }
 
-// guard runs rt's access and feature checks before its handler.
+// guard runs rt's access, feature and permission checks before its handler.
 func (srv *server) guard(rt route) http.Handler {
-	h := requireFeatures(rt.Handler, rt.Features)
+	h := requireFeatures(requirePermission(rt), rt.Features)
 	switch rt.Access {
 	case anyUser:
 	case admin:
@@ -115,6 +126,55 @@ func requireAll(next http.Handler, checks []func(*http.Request, *identity.Claims
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// permissionDenied is what a caller's groups didn't allow, so the app can tell
+// them.
+type permissionDenied struct {
+	Screen permissions.Screen `json:"screen"`
+	Action permissions.Action `json:"action"`
+}
+
+// requirePermission answers 403 when the caller's groups don't allow rt's
+// action on its screen, or on its OrScreen if it has one. A route without a
+// known screen and action, or with an unknown OrScreen, stops startup instead
+// of going unchecked.
+func requirePermission(rt route) http.Handler {
+	validActions := []permissions.Action{permissions.View, permissions.Add, permissions.Edit, permissions.Delete}
+	if !slices.Contains(permissions.All, rt.Screen) || !slices.Contains(validActions, rt.Action) {
+		panic(fmt.Sprintf("route %q: unknown screen %q or action %q", rt.Pattern, rt.Screen, rt.Action))
+	}
+	if rt.OrScreen != "" && !slices.Contains(permissions.All, rt.OrScreen) {
+		panic(fmt.Sprintf("route %q: unknown second screen %q", rt.Pattern, rt.OrScreen))
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims := claimsFrom(r)
+		allowed := claims.Can(rt.Screen, rt.Action) ||
+			(rt.OrScreen != "" && claims.Can(rt.OrScreen, rt.Action))
+		if !allowed {
+			logrus.WithFields(logrus.Fields{
+				"handler":     "requirePermission",
+				"method":      r.Method,
+				"path":        r.URL.Path,
+				"screen":      rt.Screen,
+				"action":      rt.Action,
+				"user_id":     claims.UserID,
+				"facility_id": claims.FacilityID,
+			}).Warn("permission denied")
+			writePermissionDenied(w, permissionDenied{Screen: rt.Screen, Action: rt.Action})
+			return
+		}
+		rt.Handler.ServeHTTP(w, r)
+	})
+}
+
+func writePermissionDenied(w http.ResponseWriter, denied permissionDenied) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	body := resource[permissionDenied]{Message: "You don't have permission to do this", Data: denied}
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		logrus.Error("error writing permission denied response: ", err)
+	}
 }
 
 func requireAdmin(next http.Handler) http.Handler {

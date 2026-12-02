@@ -132,6 +132,18 @@ func (db *DB) DeleteAttendance(eventId, userId int, date string, ctx context.Con
 	return result.RowsAffected, nil
 }
 
+// ExistingAttendance is the event's records, not deleted, for these users on
+// these dates.
+func (db *DB) ExistingAttendance(eventID uint, userIDs []uint, dates []string) ([]models.ProgramClassEventAttendance, error) {
+	var rows []models.ProgramClassEventAttendance
+	if err := db.Select("user_id", "date").
+		Where("event_id = ? AND user_id IN ? AND date IN ?", eventID, userIDs, dates).
+		Find(&rows).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "program_class_event_attendance")
+	}
+	return rows, nil
+}
+
 func (db *DB) GetEnrolledUserIDsForClass(classID uint, userIDs []uint) ([]uint, error) {
 	var enrolledIDs []uint
 	tx := db.Model(&models.ProgramClassEnrollment{}).

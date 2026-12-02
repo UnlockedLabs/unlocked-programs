@@ -743,26 +743,23 @@ func (db *DB) GetFacilityCalendar(args *models.QueryContext, dtRng *models.DateR
 		p.name as program_name,
 		COALESCE(iu.name_first || ' ' || iu.name_last, '') as instructor_name,
 		cl.name as class_name,
-		c.status as class_status,
-        STRING_AGG(CONCAT(u.id, ':', u.name_last, ', ', u.name_first), '|' ORDER BY u.name_last) FILTER (WHERE e.enrollment_status = 'Enrolled') AS enrolled_users`).
+		c.status as class_status`).
 		Joins("JOIN program_class_cohorts c ON c.id = pcev.cohort_id AND c.archived_at IS NULL AND c.deleted_at IS NULL").
 		Joins("JOIN program_classes cl ON cl.id = c.class_id").
 		Joins("JOIN programs p ON p.id = c.program_id").
 		Where("pcev.deleted_at IS NULL").
 		Joins("LEFT JOIN rooms r ON r.id = pcev.room_id").
 		Joins("LEFT JOIN users iu ON iu.id = pcev.instructor_id").
-		Joins("LEFT JOIN program_class_enrollments e ON e.cohort_id = c.id").
-		Joins("LEFT JOIN users u ON e.user_id = u.id").
 		Where("c.facility_id = ?", args.FacilityID)
 
 	if classID > 0 {
 		tx = tx.Where("c.id = ?", classID)
 	}
 	if !args.IsAdmin {
-		tx = tx.Where("u.id = ? AND e.enrollment_status = 'Enrolled'", args.UserID)
+		tx = tx.Where(`EXISTS (SELECT 1 FROM program_class_enrollments e
+			WHERE e.cohort_id = c.id AND e.user_id = ? AND e.enrollment_status = 'Enrolled')`, args.UserID)
 	}
-	tx = tx.Group("pcev.id, iu.name_first, iu.name_last, cl.name, c.status, c.program_id, p.name, r.name")
-	if err := tx.Scan(&events).Error; err != nil {
+	if err := tx.Order("pcev.id").Scan(&events).Error; err != nil {
 		return nil, newGetRecordsDBError(err, "program_class_events")
 	}
 
@@ -829,7 +826,6 @@ func (db *DB) GetFacilityCalendar(args *models.QueryContext, dtRng *models.DateR
 					ProgramID:         event.ProgramID,
 					ProgramName:       event.ProgramName,
 					ClassName:         event.ClassName,
-					EnrolledUsers:     event.EnrolledUsers,
 					ClassStatus:       event.ClassStatus,
 					StartTime:         &consistentOccurrence,
 					EndTime:           &endTime,
@@ -859,7 +855,6 @@ func (db *DB) GetFacilityCalendar(args *models.QueryContext, dtRng *models.DateR
 				ProgramID:         event.ProgramID,
 				ProgramName:       event.ProgramName,
 				ClassName:         event.ClassName,
-				EnrolledUsers:     event.EnrolledUsers,
 				ClassStatus:       event.ClassStatus,
 				StartTime:         &consistentOccurrence,
 				EndTime:           &endTime,
@@ -943,7 +938,6 @@ func (db *DB) GetFacilityCalendar(args *models.QueryContext, dtRng *models.DateR
 				ProgramID:              event.ProgramID,
 				ProgramName:            event.ProgramName,
 				ClassName:              event.ClassName,
-				EnrolledUsers:          event.EnrolledUsers,
 				ClassStatus:            event.ClassStatus,
 				StartTime:              &consistentOverrideDate,
 				EndTime:                &overrideEndTime,
@@ -991,7 +985,6 @@ func getLinkedOverrideEventMap(event models.FacilityProgramClassEvent, overrides
 				InstructorName:    event.InstructorName,
 				ProgramName:       event.ProgramName,
 				ClassName:         event.ClassName,
-				EnrolledUsers:     event.EnrolledUsers,
 			}
 			continue
 		}
