@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/UnlockedLabs/unlocked-programs/compare/v0.2.0...v0.3.0) (2026-12-03)
+
+
+### Features
+
+* **permissions:** check user group permissions on every program route (EN-224) ([#19](https://github.com/UnlockedLabs/unlocked-programs/issues/19)) ([f2f072d](https://github.com/UnlockedLabs/unlocked-programs/commit/f2f072d47459b70e487c0320a8c969bd3d819ce2))
+
 ## [0.2.0](https://github.com/UnlockedLabs/unlocked-programs/compare/v0.1.3...v0.2.0) (2026-11-13)
 
 
