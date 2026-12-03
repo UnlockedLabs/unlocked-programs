@@ -55,6 +55,7 @@ func tables() []any {
 		&models.ChangeLogEntry{},
 		&models.ProgramClassesHistory{},
 		&models.Room{},
+		&models.ProgramCost{},
 	}
 }
 

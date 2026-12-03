@@ -36,6 +36,12 @@ func (srv *server) routes() []route {
 		{Pattern: "PATCH /api/programs/{id}", Handler: handle(srv.handleUpdateProgram), Access: admin, Features: prog},
 		{Pattern: "GET /api/programs/csv", Handler: handle(srv.handleExportProgramCSV), Access: admin, Allow: deptAdminForAll, Features: prog},
 
+		// Costs, for department and system admins only (EN-342)
+		{Pattern: "GET /api/programs/{program_id}/costs", Handler: handle(srv.handleIndexProgramCosts), Access: admin, Allow: costAdmin, Features: prog},
+		{Pattern: "GET /api/programs/{program_id}/costs/{cost_id}", Handler: handle(srv.handleShowProgramCost), Access: admin, Allow: costAdmin, Features: prog},
+		{Pattern: "POST /api/programs/{program_id}/costs", Handler: handle(srv.handleCreateProgramCost), Access: admin, Allow: costAdmin, Features: prog},
+		{Pattern: "PATCH /api/programs/{program_id}/costs/{cost_id}", Handler: handle(srv.handleUpdateProgramCost), Access: admin, Allow: costAdmin, Features: prog},
+
 		// Classes
 		{Pattern: "GET /api/programs/{id}/classes", Handler: handle(srv.handleGetClassesForProgram), Features: prog},
 		{Pattern: "GET /api/program-classes", Handler: handle(srv.handleIndexClassesForFacility), Features: prog},
