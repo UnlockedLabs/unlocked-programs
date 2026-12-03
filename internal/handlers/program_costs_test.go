@@ -129,7 +129,8 @@ func TestProgramCostOverlap(t *testing.T) {
 	require.Equal(t, http.StatusCreated, first.status, first.body)
 	firstID := costView(t, first).ID
 
-	conflict(create(&north, "2026-06-01", "2027-05-31"), "North from 2026-01-01 to 2026-12-31")
+	conflict(create(&north, "2026-06-01", "2027-05-31"), "North from 2026-01-01 to 2026-12-31",
+		"two records for the same facility can't share a day") // the reason is given
 	conflict(create(&north, "2026-12-31", "2027-12-30"), "North from 2026-01-01 to 2026-12-31") // the last day is shared
 	conflict(create(&north, "2025-01-01", "2026-01-01"), "North from 2026-01-01 to 2026-12-31") // the first day is shared
 
@@ -141,7 +142,8 @@ func TestProgramCostOverlap(t *testing.T) {
 	nextID := costView(t, resp).ID
 
 	// A statewide record overlaps every facility's.
-	conflict(create(nil, "2026-03-01", "2026-03-31"), "North from 2026-01-01 to 2026-12-31", "South from 2026-01-01 to 2026-12-31")
+	conflict(create(nil, "2026-03-01", "2026-03-31"), "North from 2026-01-01 to 2026-12-31", "South from 2026-01-01 to 2026-12-31",
+		"a statewide record covers every facility")
 
 	// And a facility's record overlaps a statewide one.
 	resp = create(nil, "2030-01-01", "2030-12-31")
@@ -209,6 +211,13 @@ func TestProgramCostValidation(t *testing.T) {
 	// An archived program can still get a record for its past costs.
 	resp := call(t, ts, client, dept, http.MethodPost, "/api/programs/3/costs", map[string]any{
 		"facility_id": north, "pricing_method": "bulk", "start_date": "2025-01-01", "total_amount_cents": 1,
+	})
+	require.Equal(t, http.StatusCreated, resp.status, resp.body)
+
+	// So can an inactive one that a facility still offers.
+	require.NoError(t, srv.store.Exec(`UPDATE programs SET is_active = false WHERE id = 2`).Error)
+	resp = call(t, ts, client, dept, http.MethodPost, "/api/programs/2/costs", map[string]any{
+		"facility_id": north, "pricing_method": "bulk", "start_date": "2026-01-01", "total_amount_cents": 1,
 	})
 	require.Equal(t, http.StatusCreated, resp.status, resp.body)
 

@@ -271,5 +271,9 @@ func programCostConflictMessage(conflicts []models.CostConflict) string {
 		parts = append(parts, fmt.Sprintf("%s from %s to %s", c.FacilityName,
 			c.StartDate.Format(models.CostDateFormat), c.EndDate.Format(models.CostDateFormat)))
 	}
-	return "These dates overlap an existing cost record: " + strings.Join(parts, "; ")
+	return "These dates overlap an existing cost record: " + strings.Join(parts, "; ") + ". " + programCostOverlapReason
 }
+
+// programCostOverlapReason tells the user why an overlapping record is refused.
+const programCostOverlapReason = "A program's cost is counted once per day: two records for the same facility " +
+	"can't share a day, and a statewide record covers every facility, so it can't share a day with any other record."
