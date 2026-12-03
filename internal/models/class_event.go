@@ -262,9 +262,12 @@ type AttendanceRecordResponse struct {
 }
 
 type ClassEventInstance struct {
-	EventID             uint                          `json:"event_id"`
-	ClassTime           string                        `json:"class_time"` // e.g. "12:00-14:00"
-	Date                string                        `json:"date"`
+	EventID   uint   `json:"event_id"`
+	ClassTime string `json:"class_time"` // e.g. "12:00-14:00"
+	Date      string `json:"date"`
+	// HasAttendance is whether attendance was taken. It's set even when the
+	// caller can't view AttendanceRecords, which are then empty.
+	HasAttendance       bool                          `json:"has_attendance"`
 	AttendanceRecords   []ProgramClassEventAttendance `json:"attendance_records"`
 	IsCancelled         bool                          `json:"is_cancelled"`
 	IsRescheduled       bool                          `json:"is_rescheduled"`
@@ -365,7 +368,6 @@ type FacilityProgramClassEvent struct {
 	ClassName              string                     `json:"title"`
 	IsCancelled            bool                       `json:"is_cancelled"`
 	IsOverride             bool                       `json:"is_override"`
-	EnrolledUsers          string                     `json:"enrolled_users"`
 	StartTime              *time.Time                 `json:"start"`
 	EndTime                *time.Time                 `json:"end"`
 	Frequency              string                     `json:"frequency"`

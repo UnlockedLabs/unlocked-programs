@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/UnlockedLabs/unlocked-contracts/features"
+	"github.com/UnlockedLabs/unlocked-contracts/permissions"
 	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 )
@@ -570,6 +571,12 @@ func (srv *server) handleGetProgramClassEvents(w http.ResponseWriter, r *http.Re
 			models.NewPaginationInfo(1, args.PerPage, 0))
 	}
 	claims := claimsFrom(r)
+	canViewAttendance := claims.Can(permissions.Attendance, permissions.View)
+	if !canViewAttendance && r.URL.Query().Get("user_id") != "" {
+		// Even HasAttendance would give away one resident's attendance.
+		writePermissionDenied(w, permissionDenied{Screen: permissions.Attendance, Action: permissions.View})
+		return nil
+	}
 	var userId *int
 	if !claims.IsAdmin() {
 		tmp := int(claims.UserID)
@@ -613,6 +620,12 @@ func (srv *server) handleGetProgramClassEvents(w http.ResponseWriter, r *http.Re
 	instances, err := srv.store.GetClassEventInstancesWithAttendanceForRecurrence(classID, &qryCtx, month, year, userId, allInstances)
 	if err != nil {
 		return newDatabaseServiceError(err)
+	}
+	for i := range instances {
+		instances[i].HasAttendance = len(instances[i].AttendanceRecords) > 0
+		if !canViewAttendance {
+			instances[i].AttendanceRecords = []models.ProgramClassEventAttendance{}
+		}
 	}
 
 	return writePaginatedResponse(w, http.StatusOK, instances, qryCtx.IntoMeta())

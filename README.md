@@ -90,6 +90,11 @@ Settings, all from the environment:
   with core's answers: the route's own check (the user in the path, or a
   class, program or facility in the caller's facility), admin, then the
   route's features (`internal/handlers/middleware.go`).
+- **Permissions:** every route also names the screen and action it needs.
+  Once a system admin switches that screen on in core, admins need it in one
+  of their user groups. See
+  [Adding a Permission Screen](https://github.com/UnlockedLabs/unlocked-core/blob/main/docs/permissions.md)
+  in unlocked-core.
 - **Core's questions:** core's users list, resident transfer and
   deactivation, usage report, dashboard, facility list and delete check and
   account history ask Programs through `unlocked-contracts/programs`. This

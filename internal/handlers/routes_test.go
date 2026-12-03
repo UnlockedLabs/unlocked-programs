@@ -19,6 +19,7 @@ import (
 
 	"github.com/UnlockedLabs/unlocked-contracts/features"
 	"github.com/UnlockedLabs/unlocked-contracts/identity"
+	"github.com/UnlockedLabs/unlocked-contracts/permissions"
 	"github.com/UnlockedLabs/unlocked-contracts/programs"
 	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/database"
@@ -974,4 +975,376 @@ func TestProgramInFacilityIgnoresRemovedLink(t *testing.T) {
 	require.True(t, allow(r, claims))
 	require.NoError(t, srv.store.Where("program_id = ? AND facility_id = ?", 2, w.north.ID).Delete(&models.FacilitiesPrograms{}).Error)
 	require.False(t, allow(r, claims))
+}
+
+// Every route names a known screen and action, so none goes unchecked once
+// its screen's permissions are switched on, and one that didn't would stop
+// startup.
+func TestEveryRouteNamesItsPermission(t *testing.T) {
+	actions := []permissions.Action{permissions.View, permissions.Add, permissions.Edit, permissions.Delete}
+	for _, rt := range (&server{}).routes() {
+		require.Contains(t, permissions.All, rt.Screen, rt.Pattern)
+		require.Contains(t, actions, rt.Action, rt.Pattern)
+	}
+	for _, rt := range []route{
+		{Pattern: "GET /x", Handler: http.NotFoundHandler(), Action: permissions.View},
+		{Pattern: "GET /x", Handler: http.NotFoundHandler(), Screen: "nope", Action: permissions.View},
+		{Pattern: "GET /x", Handler: http.NotFoundHandler(), Screen: permissions.Programs},
+		{Pattern: "GET /x", Handler: http.NotFoundHandler(), Screen: permissions.Programs, Action: "export"},
+		{Pattern: "GET /x", Handler: http.NotFoundHandler(), Screen: permissions.Programs, Action: permissions.View, OrScreen: "nope"},
+	} {
+		require.Panics(t, func() { requirePermission(rt) }, "screen %q action %q second screen %q", rt.Screen, rt.Action, rt.OrScreen)
+	}
+}
+
+// Once a screen's permissions are on, an admin may do only what their groups
+// allow there. Until then, and for system admins and residents, routes answer
+// as before, and the route's other checks still run.
+func TestRoutePermissions(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+
+	// as is c with these grants and the Programs screen's permissions on.
+	as := func(c *identity.Claims, grants map[permissions.Screen]permissions.Grant) *identity.Claims {
+		c.Permissions = grants
+		c.EnforcedScreens = []permissions.Screen{permissions.Programs}
+		return c
+	}
+	none := map[permissions.Screen]permissions.Grant{}
+	viewOnly := map[permissions.Screen]permissions.Grant{permissions.Programs: {}}
+	canAdd := map[permissions.Screen]permissions.Grant{permissions.Programs: {Add: true}}
+	allButPrograms := map[permissions.Screen]permissions.Grant{permissions.Classes: {Add: true, Edit: true, Delete: true}}
+	sysAdmin := w.claims(w.deptAdmin)
+	sysAdmin.Role = users.SystemAdmin
+	switchedOff := w.claims(w.facAdmin)
+
+	tests := []struct {
+		name   string
+		claims *identity.Claims
+		method string
+		path   string
+		action permissions.Action // what a denied request was refused
+		status int
+	}{
+		{"no grant can't view", as(w.claims(w.facAdmin), none), http.MethodGet, "/api/programs/1", permissions.View, http.StatusForbidden},
+		{"a view grant can view", as(w.claims(w.facAdmin), viewOnly), http.MethodGet, "/api/programs/1", "", http.StatusOK},
+		{"a view grant can't add", as(w.claims(w.facAdmin), viewOnly), http.MethodPost, "/api/programs", permissions.Add, http.StatusForbidden},
+		{"a view grant can't delete", as(w.claims(w.deptAdmin), viewOnly), http.MethodDelete, "/api/programs/1", permissions.Delete, http.StatusForbidden},
+		{"an add grant can't edit", as(w.claims(w.facAdmin), canAdd), http.MethodPatch, "/api/programs/1/status", permissions.Edit, http.StatusForbidden},
+		{"an add grant can add", as(w.claims(w.facAdmin), canAdd), http.MethodPost, "/api/programs", "", http.StatusBadRequest},
+		{"another screen's grant doesn't count", as(w.claims(w.facAdmin), allButPrograms), http.MethodGet, "/api/programs/1", permissions.View, http.StatusForbidden},
+		{"a screen still off isn't checked", as(w.claims(w.facAdmin), none), http.MethodGet, "/api/rooms", "", http.StatusOK},
+		{"switched off, it answers as before", switchedOff, http.MethodGet, "/api/programs/1", "", http.StatusOK},
+		{"system admins aren't governed", as(sysAdmin, none), http.MethodGet, "/api/programs/1", "", http.StatusOK},
+		{"residents aren't governed", as(w.claims(w.resident), none), http.MethodGet, "/api/programs", "", http.StatusOK},
+		{"the admin check still runs first", as(w.claims(w.resident), none), http.MethodPost, "/api/programs", "", http.StatusUnauthorized},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := call(t, ts, client, tt.claims, tt.method, tt.path, map[string]any{})
+			require.Equal(t, tt.status, resp.status, resp.body)
+			if tt.action != "" {
+				require.Equal(t, "You don't have permission to do this", message(t, resp))
+				var body resource[permissionDenied]
+				require.NoError(t, json.Unmarshal([]byte(resp.body), &body))
+				require.Equal(t, permissionDenied{Screen: permissions.Programs, Action: tt.action}, body.Data)
+			}
+		})
+	}
+}
+
+// One save both takes attendance and changes it, so a new record takes
+// Attendance's Add and an existing one its Edit. A save that needs either and
+// lacks it changes nothing. A deleted record marked again counts as new.
+func TestSaveAttendancePermission(t *testing.T) {
+	const path = "/api/program-classes/1/events/1/attendance"
+	attendance := []permissions.Screen{permissions.Attendance}
+	grant := func(g permissions.Grant) map[permissions.Screen]permissions.Grant {
+		return map[permissions.Screen]permissions.Grant{permissions.Attendance: g}
+	}
+	viewOnly, addOnly, editOnly, addEdit := grant(permissions.Grant{}), grant(permissions.Grant{Add: true}), grant(permissions.Grant{Edit: true}), grant(permissions.Grant{Add: true, Edit: true})
+
+	tests := []struct {
+		name     string
+		on       []permissions.Screen
+		grants   map[permissions.Screen]permissions.Grant
+		sysAdmin bool
+		deleted  bool // the resident's 2026-01-19 record was deleted first
+		save     []string
+		denied   permissions.Action
+	}{
+		{"add can take new attendance", attendance, addOnly, false, false, []string{"2026-01-26"}, ""},
+		{"add can't change attendance", attendance, addOnly, false, false, []string{"2026-01-05"}, permissions.Edit},
+		{"add can't change attendance alongside new", attendance, addOnly, false, false, []string{"2026-01-26", "2026-01-05"}, permissions.Edit},
+		{"add can mark a deleted record again", attendance, addOnly, false, true, []string{"2026-01-19"}, ""},
+		{"edit can change attendance", attendance, editOnly, false, false, []string{"2026-01-05"}, ""},
+		{"edit can't take new attendance", attendance, editOnly, false, false, []string{"2026-01-26"}, permissions.Add},
+		{"view can't take attendance", attendance, viewOnly, false, false, []string{"2026-01-26"}, permissions.Add},
+		{"add and edit can do both", attendance, addEdit, false, false, []string{"2026-01-26", "2026-01-05"}, ""},
+		{"switched off, it answers as before", nil, viewOnly, false, false, []string{"2026-01-05"}, ""},
+		{"system admins aren't governed", attendance, nil, true, false, []string{"2026-01-05"}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, client, srv, lms := newRouteTest(t)
+			w := seedPrograms(t, srv.store, lms)
+			c := w.claims(w.facAdmin)
+			c.EnforcedScreens, c.Permissions = tt.on, tt.grants
+			if tt.sysAdmin {
+				c.Role = users.SystemAdmin
+			}
+			if tt.deleted {
+				require.NoError(t, srv.store.Where("event_id = 1 AND user_id = ? AND date = '2026-01-19'", w.resident.ID).Delete(&models.ProgramClassEventAttendance{}).Error)
+			}
+			statuses := func() map[string]string {
+				var rows []models.ProgramClassEventAttendance
+				require.NoError(t, srv.store.Where("event_id = 1 AND user_id = ?", w.resident.ID).Find(&rows).Error)
+				got := map[string]string{}
+				for _, r := range rows {
+					got[r.Date] = string(r.AttendanceStatus)
+				}
+				return got
+			}
+			before := statuses()
+			body := []map[string]any{}
+			for _, date := range tt.save {
+				body = append(body, map[string]any{"user_id": w.resident.ID, "date": date, "attendance_status": "absent_excused"})
+			}
+
+			resp := call(t, ts, client, c, http.MethodPost, path, body)
+			if tt.denied != "" {
+				require.Equal(t, http.StatusForbidden, resp.status, resp.body)
+				var denied resource[permissionDenied]
+				require.NoError(t, json.Unmarshal([]byte(resp.body), &denied))
+				require.Equal(t, permissionDenied{Screen: permissions.Attendance, Action: tt.denied}, denied.Data)
+				require.Equal(t, before, statuses())
+				return
+			}
+			require.Equal(t, http.StatusOK, resp.status, resp.body)
+			for _, date := range tt.save {
+				require.Equal(t, "absent_excused", statuses()[date], date)
+			}
+		})
+	}
+}
+
+// The room and instructor lists and the bulk cancel preview fill forms on both
+// Classes and Schedule, so viewing either screen allows them. Adding a room
+// still takes Classes.
+func TestSharedListPermissions(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+
+	both := []permissions.Screen{permissions.Classes, permissions.Schedule}
+	classesOn := []permissions.Screen{permissions.Classes}
+	none := map[permissions.Screen]permissions.Grant{}
+	classes := map[permissions.Screen]permissions.Grant{permissions.Classes: {}}
+	schedule := map[permissions.Screen]permissions.Grant{permissions.Schedule: {}}
+	allSchedule := map[permissions.Screen]permissions.Grant{permissions.Schedule: {Add: true, Edit: true, Delete: true}}
+
+	as := func(on []permissions.Screen, grants map[permissions.Screen]permissions.Grant) *identity.Claims {
+		c := w.claims(w.facAdmin)
+		c.EnforcedScreens, c.Permissions = on, grants
+		return c
+	}
+	lists := []string{
+		"/api/rooms",
+		fmt.Sprintf("/api/program-facilities/%d/instructors", w.facAdmin.FacilityID),
+		fmt.Sprintf("/api/instructors/%d/classes?start_date=2026-01-01&end_date=2026-01-31", w.facAdmin.ID),
+	}
+	tests := []struct {
+		name   string
+		claims *identity.Claims
+		status int
+	}{
+		{"Classes alone", as(both, classes), http.StatusOK},
+		{"Schedule alone", as(both, schedule), http.StatusOK},
+		{"neither", as(both, none), http.StatusForbidden},
+		{"neither, with Schedule still off", as(classesOn, none), http.StatusOK},
+	}
+	for _, tt := range tests {
+		for _, path := range lists {
+			t.Run(tt.name+" "+path, func(t *testing.T) {
+				resp := call(t, ts, client, tt.claims, http.MethodGet, path, nil)
+				require.Equal(t, tt.status, resp.status, resp.body)
+			})
+		}
+	}
+
+	resp := call(t, ts, client, as(both, allSchedule), http.MethodPost, "/api/rooms", map[string]any{"name": "Room 1"})
+	require.Equal(t, http.StatusForbidden, resp.status, resp.body)
+}
+
+// Calendars don't name the residents in a class: they take only Schedule's
+// permission, not Enrollments'. A resident still sees only the classes they're
+// enrolled in.
+func TestCalendarsLeaveOutResidents(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	const january = "?start_dt=2026-01-01&end_dt=2026-02-01"
+
+	tests := []struct {
+		name       string
+		user       *models.User
+		path       string
+		wantEvents bool
+	}{
+		{"an admin's", w.facAdmin, "/api/admin-calendar", true},
+		{"an enrolled resident's", w.resident, "/api/student-calendar", true},
+		{"a resident's who isn't enrolled", w.newbie, "/api/student-calendar", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := call(t, ts, client, w.claims(tt.user), http.MethodGet, tt.path+january, nil)
+			require.Equal(t, http.StatusOK, resp.status, resp.body)
+			var body resource[[]map[string]any]
+			require.NoError(t, json.Unmarshal([]byte(resp.body), &body))
+			require.Equal(t, tt.wantEvents, len(body.Data) > 0, resp.body)
+			seen := map[string]bool{}
+			for _, e := range body.Data {
+				require.NotContains(t, e, "enrolled_users")
+				// Joining enrollments without grouping would repeat a session
+				// for each resident.
+				key := fmt.Sprint(e["id"], e["start"])
+				require.False(t, seen[key], "session listed twice: %s", key)
+				seen[key] = true
+			}
+			require.NotContains(t, resp.body, "Doe, John")
+		})
+	}
+}
+
+// A class's enrollment records take Enrollments' permission, even on the
+// class routes, which take Classes'. Its totals don't. Permissions don't
+// govern residents, so they never get the records: they're other residents'.
+func TestClassEnrollmentRecordsPermission(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+
+	both := []permissions.Screen{permissions.Classes, permissions.Enrollments}
+	classes := map[permissions.Screen]permissions.Grant{permissions.Classes: {Add: true, Edit: true, Delete: true}}
+	classesAndEnrollments := map[permissions.Screen]permissions.Grant{permissions.Classes: {}, permissions.Enrollments: {}}
+	as := func(on []permissions.Screen, grants map[permissions.Screen]permissions.Grant) *identity.Claims {
+		c := w.claims(w.facAdmin)
+		c.EnforcedScreens, c.Permissions = on, grants
+		return c
+	}
+	sysAdmin := as(both, nil)
+	sysAdmin.Role = users.SystemAdmin
+
+	tests := []struct {
+		name        string
+		claims      *identity.Claims
+		wantRecords bool
+	}{
+		{"Classes alone", as(both, classes), false},
+		{"Classes and Enrollments", as(both, classesAndEnrollments), true},
+		{"Enrollments still off", as([]permissions.Screen{permissions.Classes}, classes), true},
+		{"a system admin", sysAdmin, true},
+		{"a resident in the class", w.claims(w.resident), false},
+		{"a resident who isn't in the class", w.claims(w.newbie), false},
+	}
+	type class struct {
+		ID          uint             `json:"id"`
+		Enrolled    int              `json:"enrolled"`
+		Enrollments []map[string]any `json:"enrollments"`
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := call(t, ts, client, tt.claims, http.MethodGet, "/api/program-classes/1", nil)
+			require.Equal(t, http.StatusOK, resp.status, resp.body)
+			var one resource[class]
+			require.NoError(t, json.Unmarshal([]byte(resp.body), &one))
+
+			// Facility admins get their own facility's classes either way.
+			resp = call(t, ts, client, tt.claims, http.MethodGet, "/api/program-classes?facility=all", nil)
+			require.Equal(t, http.StatusOK, resp.status, resp.body)
+			var list resource[[]class]
+			require.NoError(t, json.Unmarshal([]byte(resp.body), &list))
+			i := slices.IndexFunc(list.Data, func(c class) bool { return c.ID == 1 })
+			require.NotEqual(t, -1, i, resp.body)
+
+			for _, c := range []class{one.Data, list.Data[i]} {
+				require.Equal(t, 3, c.Enrolled)
+				require.NotNil(t, c.Enrollments)
+				require.Equal(t, tt.wantRecords, len(c.Enrollments) > 0)
+			}
+			if !tt.wantRecords {
+				for _, c := range list.Data {
+					require.Empty(t, c.Enrollments, "class %d", c.ID)
+				}
+			}
+		})
+	}
+}
+
+// A class's sessions say whether attendance was taken, but who attended takes
+// Attendance's permission, as does asking about one resident. Taking
+// attendance starts from the sessions, so viewing Attendance allows them too.
+// A resident gets only their own attendance.
+func TestSessionAttendancePermission(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+
+	both := []permissions.Screen{permissions.Schedule, permissions.Attendance}
+	schedule := map[permissions.Screen]permissions.Grant{permissions.Schedule: {Add: true, Edit: true, Delete: true}}
+	attendance := map[permissions.Screen]permissions.Grant{permissions.Attendance: {}}
+	as := func(on []permissions.Screen, grants map[permissions.Screen]permissions.Grant) *identity.Claims {
+		c := w.claims(w.facAdmin)
+		c.EnforcedScreens, c.Permissions = on, grants
+		return c
+	}
+	sysAdmin := as(both, nil)
+	sysAdmin.Role = users.SystemAdmin
+	everyone := []uint{w.resident.ID, w.mmajor.ID}
+
+	const sessions = "/api/program-classes/1/events?month=1&year=2026"
+	oneResident := fmt.Sprintf("%s&user_id=%d", sessions, w.resident.ID)
+	tests := []struct {
+		name      string
+		claims    *identity.Claims
+		path      string
+		status    int
+		wantUsers []uint // whose records there are
+	}{
+		{"Schedule alone", as(both, schedule), sessions, http.StatusOK, nil},
+		{"Schedule alone, one resident", as(both, schedule), oneResident, http.StatusForbidden, nil},
+		{"Schedule alone, one resident's dates", as(both, schedule), oneResident + "&dates=true", http.StatusForbidden, nil},
+		{"Attendance alone", as(both, attendance), sessions, http.StatusOK, everyone},
+		{"Attendance alone, one resident", as(both, attendance), oneResident, http.StatusOK, []uint{w.resident.ID}},
+		{"neither", as(both, nil), sessions, http.StatusForbidden, nil},
+		{"Attendance still off", as([]permissions.Screen{permissions.Schedule}, schedule), sessions, http.StatusOK, everyone},
+		{"a system admin", sysAdmin, sessions, http.StatusOK, everyone},
+		{"a resident", w.claims(w.resident), sessions, http.StatusOK, []uint{w.resident.ID}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := call(t, ts, client, tt.claims, http.MethodGet, tt.path, nil)
+			require.Equal(t, tt.status, resp.status, resp.body)
+			if tt.status != http.StatusOK {
+				return
+			}
+			var body resource[[]struct {
+				Date          string `json:"date"`
+				HasAttendance bool   `json:"has_attendance"`
+				Records       []struct {
+					UserID uint `json:"user_id"`
+				} `json:"attendance_records"`
+			}]
+			require.NoError(t, json.Unmarshal([]byte(resp.body), &body))
+			var gotUsers []uint
+			taken := map[string]bool{}
+			for _, session := range body.Data {
+				if session.HasAttendance {
+					taken[session.Date] = true
+				}
+				for _, r := range session.Records {
+					gotUsers = append(gotUsers, r.UserID)
+				}
+			}
+			slices.Sort(gotUsers)
+			require.Equal(t, tt.wantUsers, slices.Compact(gotUsers))
+			require.Equal(t, map[string]bool{"2026-01-05": true, "2026-01-19": true}, taken)
+		})
+	}
 }

@@ -148,6 +148,17 @@ func (srv *server) handleUpdateProgramClassEnrollments(w http.ResponseWriter, r 
 	if class.CannotUpdateClassWithEnrollment(enrollment.EnrollmentStatus) {
 		return newBadRequestServiceError(err, "cannot perform action due to invalid class or enrollment status")
 	}
+	// Cancelled is for enrollments made by mistake. The roster can't always
+	// see attendance, so the rule is kept here for every caller.
+	if enrollment.EnrollmentStatus == models.EnrollmentCancelled {
+		hasAttendance, err := srv.store.AnyAttendanceInClass(classId, enrollment.UserIDs)
+		if err != nil {
+			return newDatabaseServiceError(err)
+		}
+		if hasAttendance {
+			return newBadRequestServiceError(errors.New("resident has attendance in the class"), "Cannot unenroll after attendance has been taken")
+		}
+	}
 	switch enrollment.EnrollmentStatus {
 	case "Completed":
 		// The completion records the admin's email, from the users table as

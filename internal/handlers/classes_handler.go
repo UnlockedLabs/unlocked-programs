@@ -11,6 +11,7 @@ import (
 
 	"github.com/UnlockedLabs/unlocked-contracts/features"
 	"github.com/UnlockedLabs/unlocked-contracts/identity"
+	"github.com/UnlockedLabs/unlocked-contracts/permissions"
 	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	logrus "github.com/sirupsen/logrus"
@@ -47,7 +48,18 @@ func (srv *server) handleGetClass(w http.ResponseWriter, r *http.Request, log sL
 		log.add("class_id", id)
 		return newDatabaseServiceError(err)
 	}
+	if !canViewEnrollments(claimsFrom(r)) {
+		class.Enrollments = []models.ProgramClassEnrollment{}
+	}
 	return writeJsonResponse(w, http.StatusOK, class)
+}
+
+// canViewEnrollments reports whether a class may include its enrollment
+// records. The class routes themselves take only Classes' permission, and
+// residents, whom permissions don't govern, may call them too. They never get
+// the records, which include other residents'.
+func canViewEnrollments(claims *identity.Claims) bool {
+	return claims.IsAdmin() && claims.Can(permissions.Enrollments, permissions.View)
 }
 
 func (srv *server) handleIndexClassesForFacility(w http.ResponseWriter, r *http.Request, log sLog) error {
@@ -63,6 +75,11 @@ func (srv *server) handleIndexClassesForFacility(w http.ResponseWriter, r *http.
 	classes, err := srv.store.GetClasses(&args, facilityID)
 	if err != nil {
 		return newDatabaseServiceError(err)
+	}
+	if !canViewEnrollments(claims) {
+		for i := range classes {
+			classes[i].Enrollments = []models.ProgramClassEnrollment{}
+		}
 	}
 	if claims.HasFeature(features.ProviderPlatforms) {
 		// Provider classes are read over HTTP, which is far slower than our own
