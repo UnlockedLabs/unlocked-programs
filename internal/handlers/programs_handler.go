@@ -174,6 +174,9 @@ func (srv *server) handleCreateProgram(w http.ResponseWriter, r *http.Request, l
 	if len(program.Facilities) == 0 {
 		program.Facilities = []int{int(claims.FacilityID)}
 	}
+	if err := srv.requireInstitutions(models.IterMap(func(id int) uint { return uint(id) }, program.Facilities)...); err != nil {
+		return err
+	}
 
 	newProg := models.Program{
 		Name:                 program.Name,
@@ -212,6 +215,9 @@ func (srv *server) handleUpdateProgram(w http.ResponseWriter, r *http.Request, l
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
 		return newInvalidIdServiceError(err, "program ID")
+	}
+	if err := srv.requireInstitutions(models.IterMap(func(id int) uint { return uint(id) }, programForm.Facilities)...); err != nil {
+		return err
 	}
 	programID := uint(id)
 	theProg := models.Program{

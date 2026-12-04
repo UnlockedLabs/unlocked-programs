@@ -76,6 +76,7 @@
       "create_user_id": null,
       "created_at": "<time>",
       "id": 2,
+      "location_type": "I",
       "login_activity": null,
       "name": "North",
       "programs": null,
