@@ -1408,3 +1408,77 @@ func TestHideAttendance(t *testing.T) {
 	hideAttendance(programs)
 	require.Equal(t, models.ResidentProgramClassInfo{EnrollmentStatus: models.Enrolled}, programs[0])
 }
+
+// An A location, such as Central Office, holds staff, so no program, class or
+// room can be put there, even by an admin who works there.
+func TestAdminLocationsHoldNoPrograms(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	office := &models.Facility{Name: "Central Office", Timezone: "America/Chicago", LocationType: users.Admin}
+	require.NoError(t, srv.store.Create(office).Error)
+	officeAdmin := &models.User{Username: "officeadmin", NameFirst: "Test", NameLast: "User", Role: users.FacilityAdmin,
+		Email: "officeadmin@example.com", FacilityID: office.ID}
+	require.NoError(t, srv.store.Create(officeAdmin).Error)
+	claims := w.claims(officeAdmin)
+	claims.LocationType = users.Admin
+
+	at := func(path string, facility uint) string { return fmt.Sprintf("%s?facility_id=%d", path, facility) }
+	program := func(name string, facilities ...uint) map[string]any {
+		body := map[string]any{"name": name, "description": "d", "funding_type": "Other", "is_active": true,
+			"program_types": []map[string]any{{"program_type": "Life_Skills"}}, "credit_types": []map[string]any{{"credit_type": "Participation"}}}
+		if facilities != nil {
+			body["facilities"] = facilities
+		}
+		return body
+	}
+	class := map[string]any{"program_id": 1, "name": "Evening", "capacity": 10, "start_dt": "2099-01-05T00:00:00Z"}
+	tests := []struct {
+		name    string
+		method  string
+		path    string
+		body    any
+		allowed bool
+	}{
+		{"room at an institution", http.MethodPost, at("/api/rooms", w.north.ID), map[string]any{"name": "Room North"}, true},
+		{"room at an A location", http.MethodPost, at("/api/rooms", office.ID), map[string]any{"name": "Room Office"}, false},
+		{"class at an A location", http.MethodPost, at("/api/classes", office.ID), class, false},
+		{"program at an institution", http.MethodPost, "/api/programs", program("Gardening", w.north.ID), true},
+		{"program at an A location", http.MethodPost, "/api/programs", program("Cooking", w.north.ID, office.ID), false},
+		{"program at the caller's own A location", http.MethodPost, "/api/programs", program("Painting"), false},
+		{"program moved to an A location", http.MethodPatch, "/api/programs/1", program("Adult Literacy", w.north.ID, office.ID), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := call(t, ts, client, claims, tt.method, tt.path, tt.body)
+			if tt.allowed {
+				require.Less(t, resp.status, 300, resp.body)
+				return
+			}
+			require.Equal(t, http.StatusBadRequest, resp.status, resp.body)
+			require.Contains(t, message(t, resp), "institution")
+		})
+	}
+	var linked int64
+	require.NoError(t, srv.store.Table("facilities_programs").Where("facility_id = ?", office.ID).Count(&linked).Error)
+	require.Zero(t, linked, "programs offered at the A location")
+
+	t.Run("facility lists leave it out", func(t *testing.T) {
+		summaries, err := srv.store.GetFacilityHealthSummaries(&models.QueryContext{Ctx: t.Context()}, nil)
+		require.NoError(t, err)
+		var summaryIDs []uint
+		for _, s := range summaries {
+			summaryIDs = append(summaryIDs, s.FacilityID)
+		}
+		require.Contains(t, summaryIDs, w.north.ID)
+		require.NotContains(t, summaryIDs, office.ID, "facility health")
+
+		institutions, err := srv.store.GetInstitutionsOrdered()
+		require.NoError(t, err)
+		var institutionIDs []uint
+		for _, f := range institutions {
+			institutionIDs = append(institutionIDs, f.ID)
+		}
+		require.Contains(t, institutionIDs, w.north.ID)
+		require.NotContains(t, institutionIDs, office.ID, "Canvas classes by facility")
+	})
+}

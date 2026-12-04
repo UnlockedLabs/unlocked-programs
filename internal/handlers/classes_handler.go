@@ -141,7 +141,7 @@ func (srv *server) handleCreateClass(w http.ResponseWriter, r *http.Request, log
 		return newJSONReqBodyServiceError(err)
 	}
 
-	facilityID, err := requireFacilityID(r)
+	facilityID, err := srv.requireInstitutionID(r)
 	if err != nil {
 		return err
 	}

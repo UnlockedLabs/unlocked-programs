@@ -79,7 +79,7 @@ func (srv *server) handleCreateProgramClass(w http.ResponseWriter, r *http.Reque
 		return newJSONReqBodyServiceError(err)
 	}
 
-	facilityID, err := requireFacilityID(r)
+	facilityID, err := srv.requireInstitutionID(r)
 	if err != nil {
 		return err
 	}

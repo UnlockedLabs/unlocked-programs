@@ -951,7 +951,7 @@ func (srv *server) fetchCanvasClassesAllProvidersAllFacilities() ([]models.Progr
 	if err != nil {
 		return nil, nil, err
 	}
-	facilities, err := srv.store.GetAllFacilitiesOrdered()
+	facilities, err := srv.store.GetInstitutionsOrdered()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1293,7 +1293,7 @@ func (srv *server) handleGetCanvasClassesByFacility(w http.ResponseWriter, r *ht
 	entries := listing.Courses
 
 	// Get all facilities.
-	facilities, err := srv.store.GetAllFacilitiesOrdered()
+	facilities, err := srv.store.GetInstitutionsOrdered()
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}

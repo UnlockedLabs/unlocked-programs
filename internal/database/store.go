@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	"github.com/go-playground/validator/v10"
 	log "github.com/sirupsen/logrus"
@@ -39,9 +40,9 @@ func (db *DB) DeactivatedUsersPresent(userIDs []int) (bool, error) {
 	return count > 0, nil
 }
 
-func (db *DB) GetAllFacilitiesOrdered() ([]models.Facility, error) {
+func (db *DB) GetInstitutionsOrdered() ([]models.Facility, error) {
 	var facilities []models.Facility
-	if err := db.Order("name").Find(&facilities).Error; err != nil {
+	if err := db.Where("location_type = ?", users.Institution).Order("name").Find(&facilities).Error; err != nil {
 		return nil, newGetRecordsDBError(err, "facilities")
 	}
 	return facilities, nil
@@ -53,6 +54,14 @@ func (db *DB) GetFacilityByID(id int) (*models.Facility, error) {
 		return nil, newNotFoundDBError(err, "facilities")
 	}
 	return &facility, nil
+}
+
+func (db *DB) GetFacilitiesByIDs(ids []uint) ([]models.Facility, error) {
+	var facilities []models.Facility
+	if err := db.Where("id IN ?", ids).Find(&facilities).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "facilities")
+	}
+	return facilities, nil
 }
 
 func (db *DB) GetFacilityNamesByIDs(ids []uint) ([]string, error) {
