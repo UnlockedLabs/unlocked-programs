@@ -540,6 +540,8 @@ func TestRouteAccess(t *testing.T) {
 		// selfOrAdminResidentPrograms is selfOrAdmin, and residents also need
 		// the resident_programs feature.
 		selfOrAdminResidentPrograms
+		// deptAdminOnly is department and system admins.
+		deptAdminOnly
 	)
 	north, south := w.north.ID, w.south.ID
 	user := func(format string, u *models.User) string { return fmt.Sprintf(format, u.ID) }
@@ -570,6 +572,10 @@ func TestRouteAccess(t *testing.T) {
 		{http.MethodPatch, "/api/programs/1/status", "", admin, true},
 		{http.MethodPatch, "/api/programs/1", "", admin, true},
 		{http.MethodGet, "/api/programs/csv", "/api/programs/csv?all=true", deptAdminForAll, true},
+		{http.MethodGet, "/api/programs/1/costs", "", deptAdminOnly, true},
+		{http.MethodGet, "/api/programs/1/costs/1", "", deptAdminOnly, true},
+		{http.MethodPost, "/api/programs/1/costs", "", deptAdminOnly, true},
+		{http.MethodPatch, "/api/programs/1/costs/1", "", deptAdminOnly, true},
 
 		// Classes
 		{http.MethodGet, "/api/classes", "", anyUser, true},
@@ -672,11 +678,16 @@ func TestRouteAccess(t *testing.T) {
 	for _, rt := range routes {
 		t.Run(rt.method+" "+rt.own, func(t *testing.T) {
 			// The North facility admin passes every access check on own, so a
-			// 401 here is the feature check.
+			// 401 here is the feature check. A route for department admins
+			// only checks the department admin instead.
+			gate := facAdmin
+			if rt.access == deptAdminOnly {
+				gate = deptAdmin
+			}
 			if rt.gated {
-				featureOff(t, rt.method, rt.own, noPrograms(facAdmin))
+				featureOff(t, rt.method, rt.own, noPrograms(gate))
 			} else {
-				passes(t, rt.method, rt.own, noPrograms(facAdmin))
+				passes(t, rt.method, rt.own, noPrograms(gate))
 			}
 
 			switch rt.access {
@@ -711,6 +722,10 @@ func TestRouteAccess(t *testing.T) {
 					notAllowed(t, rt.method, rt.own, noResidentPrograms(resident))
 					passes(t, rt.method, rt.own, noResidentPrograms(facAdmin))
 				}
+			case deptAdminOnly:
+				notAllowed(t, rt.method, rt.own, resident)
+				notAllowed(t, rt.method, rt.own, facAdmin)
+				passes(t, rt.method, rt.own, deptAdmin)
 			case residentPrograms:
 				passes(t, rt.method, rt.own, resident)
 				notAllowed(t, rt.method, rt.own, noResidentPrograms(resident))
