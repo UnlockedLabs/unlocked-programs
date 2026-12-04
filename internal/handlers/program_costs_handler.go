@@ -111,7 +111,12 @@ func (srv *server) handleCreateProgramCost(w http.ResponseWriter, r *http.Reques
 			return newBadRequestServiceError(nil, "the facility doesn't offer this program")
 		}
 	}
-	return srv.saveProgramCost(w, r, log, &cost, http.StatusCreated)
+	log.add("program_id", programID)
+	conflicts, err := srv.WithUserContext(r).CreateProgramCost(&cost)
+	if err != nil {
+		return newDatabaseServiceError(err)
+	}
+	return srv.writeProgramCost(w, log, &cost, conflicts, http.StatusCreated)
 }
 
 func (srv *server) handleUpdateProgramCost(w http.ResponseWriter, r *http.Request, log sLog) error {
@@ -130,27 +135,28 @@ func (srv *server) handleUpdateProgramCost(w http.ResponseWriter, r *http.Reques
 	if form.FacilityID != nil {
 		return newBadRequestServiceError(nil, "facility_id can't be changed; add a new record instead")
 	}
-	cost, err := srv.store.GetProgramCostForEdit(programID, costID)
+	log.add("program_id", programID)
+	// The form is applied to the record as the store reads it under the
+	// program's lock, so a concurrent edit's changes are never written back.
+	cost, conflicts, err := srv.WithUserContext(r).UpdateProgramCost(programID, costID, func(cost *models.ProgramCost) error {
+		if err := applyProgramCostForm(cost, form); err != nil {
+			return err
+		}
+		return validateProgramCost(*cost)
+	})
+	var svcErr serviceError
+	if errors.As(err, &svcErr) {
+		return svcErr
+	}
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
-	if err := applyProgramCostForm(cost, form); err != nil {
-		return err
-	}
-	if err := validateProgramCost(*cost); err != nil {
-		return err
-	}
-	return srv.saveProgramCost(w, r, log, cost, http.StatusOK)
+	return srv.writeProgramCost(w, log, cost, conflicts, http.StatusOK)
 }
 
-// saveProgramCost saves cost and answers with it, or with 409 and the records
-// whose dates it overlaps.
-func (srv *server) saveProgramCost(w http.ResponseWriter, r *http.Request, log sLog, cost *models.ProgramCost, status int) error {
-	log.add("program_id", cost.ProgramID)
-	conflicts, err := srv.WithUserContext(r).SaveProgramCost(cost)
-	if err != nil {
-		return newDatabaseServiceError(err)
-	}
+// writeProgramCost answers with the saved cost, or with 409 and the records
+// whose dates it overlaps when nothing was saved.
+func (srv *server) writeProgramCost(w http.ResponseWriter, log sLog, cost *models.ProgramCost, conflicts []models.CostConflict, status int) error {
 	if len(conflicts) > 0 {
 		return writeProgramCostConflictResponse(w, conflicts)
 	}

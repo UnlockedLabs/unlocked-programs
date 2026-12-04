@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -167,6 +168,43 @@ func TestProgramCostOverlap(t *testing.T) {
 	require.NoError(t, srv.store.Delete(&models.ProgramCost{}, firstID).Error)
 	resp = create(&north, "2026-06-01", "2026-06-30")
 	require.Equal(t, http.StatusCreated, resp.status, resp.body)
+}
+
+// An edit is made to the record as stored when the save starts: two edits of
+// different fields both stay, and an edit that fails saves nothing.
+func TestProgramCostEditsKeepEachOther(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	dept := w.claims(w.deptAdmin)
+
+	resp := call(t, ts, client, dept, http.MethodPost, "/api/programs/1/costs", map[string]any{
+		"facility_id": w.north.ID, "pricing_method": "per_seat", "start_date": "2026-01-01",
+		"seats_purchased": 20, "price_per_seat_cents": 100,
+	})
+	require.Equal(t, http.StatusCreated, resp.status, resp.body)
+	id := costView(t, resp).ID
+	path := fmt.Sprintf("/api/programs/1/costs/%d", id)
+
+	resp = call(t, ts, client, dept, http.MethodPatch, path, map[string]any{"end_date": "2026-06-30"})
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+	resp = call(t, ts, client, dept, http.MethodPatch, path, map[string]any{"price_per_seat_cents": 200})
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+	both := costView(t, call(t, ts, client, dept, http.MethodGet, path, nil))
+	require.Equal(t, costDate(t, "2026-06-30"), both.EndDate, "the first edit stays")
+	require.Equal(t, int64(200), *both.PricePerSeatCents)
+
+	// The edit gets the stored record, and its error comes back as it is.
+	refused := errors.New("refused")
+	_, _, err := srv.store.UpdateProgramCost(1, id, func(cost *models.ProgramCost) error {
+		require.Equal(t, costDate(t, "2026-06-30"), cost.EndDate.UTC())
+		require.Equal(t, int64(200), *cost.PricePerSeatCents)
+		seats := int64(1)
+		cost.SeatsPurchased = &seats
+		return refused
+	})
+	require.ErrorIs(t, err, refused)
+	require.Equal(t, int64(20), *costView(t, call(t, ts, client, dept, http.MethodGet, path, nil)).SeatsPurchased,
+		"nothing is saved when the edit fails")
 }
 
 // Bad records are refused with 400 and nothing is saved.

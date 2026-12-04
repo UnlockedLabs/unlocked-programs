@@ -1,6 +1,7 @@
 package database
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -13,8 +14,13 @@ import (
 // period (EN-342). Nothing else reads program_costs, so cost never appears in
 // a program's own answers, its exports or its reports.
 
+// newCostNotFoundDBError is a 404 when what doesn't exist, and a plain read
+// error for anything else (a dropped connection must not answer "not found").
 func newCostNotFoundDBError(err error, what string) DBError {
-	return DBError{Status: http.StatusNotFound, Message: what + " not found", InternalErr: err}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return DBError{Status: http.StatusNotFound, Message: what + " not found", InternalErr: err}
+	}
+	return newGetRecordsDBError(err, what)
 }
 
 // GetProgramCost is cost record costID of program programID.
@@ -28,16 +34,6 @@ func (db *DB) GetProgramCost(programID, costID uint) (*models.ProgramCostView, e
 		return nil, err
 	}
 	return &views[0], nil
-}
-
-// GetProgramCostForEdit is cost record costID of program programID as it is
-// stored, for a change to be made to it.
-func (db *DB) GetProgramCostForEdit(programID, costID uint) (*models.ProgramCost, error) {
-	var cost models.ProgramCost
-	if err := db.Where("program_id = ?", programID).First(&cost, costID).Error; err != nil {
-		return nil, newCostNotFoundDBError(err, "program cost")
-	}
-	return &cost, nil
 }
 
 // ListProgramCosts is a page of program programID's live cost records, newest
@@ -76,36 +72,23 @@ func (db *DB) FacilityOffersProgram(programID, facilityID uint) (bool, error) {
 	return count > 0, nil
 }
 
-// SaveProgramCost creates cost, or updates it when it has an ID, unless its
-// dates overlap another live record of the program in the same scope. Then it
-// saves nothing and returns the records in the way. Two records are in the
-// same scope when they are for the same facility, or when either is statewide,
-// so a facility's cost is never counted twice. The program's row stays locked
-// until the save ends, so two saves for one program can't both pass the check.
-func (db *DB) SaveProgramCost(cost *models.ProgramCost) ([]models.CostConflict, error) {
+// CreateProgramCost saves the new record cost, unless its dates overlap
+// another live record of the program in the same scope. Then it saves nothing
+// and returns the records in the way. Two records are in the same scope when
+// they are for the same facility, or when either is statewide, so a facility's
+// cost is never counted twice.
+func (db *DB) CreateProgramCost(cost *models.ProgramCost) ([]models.CostConflict, error) {
 	var conflicts []models.CostConflict
 	err := db.Transaction(func(tx *gorm.DB) error {
-		var program models.Program
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&program, cost.ProgramID).Error; err != nil {
-			return newCostNotFoundDBError(err, "program")
+		if err := lockProgram(tx, cost.ProgramID); err != nil {
+			return err
 		}
 		var err error
-		if conflicts, err = findCostConflicts(tx, cost); err != nil {
-			return newGetRecordsDBError(err, "program costs")
+		if conflicts, err = findCostConflicts(tx, cost); err != nil || len(conflicts) > 0 {
+			return err
 		}
-		if len(conflicts) > 0 {
-			return nil
-		}
-		if cost.ID == 0 {
-			if err := tx.Create(cost).Error; err != nil {
-				return newCreateDBError(err, "program costs")
-			}
-			return nil
-		}
-		// Save writes every column, so the other pricing method's columns
-		// are cleared when the method changes.
-		if err := tx.Save(cost).Error; err != nil {
-			return newUpdateDBError(err, "program costs")
+		if err := tx.Create(cost).Error; err != nil {
+			return newCreateDBError(err, "program costs")
 		}
 		return nil
 	})
@@ -115,8 +98,55 @@ func (db *DB) SaveProgramCost(cost *models.ProgramCost) ([]models.CostConflict, 
 	return conflicts, nil
 }
 
+// UpdateProgramCost changes cost record costID of program programID: it reads
+// the record, lets edit change it (an error from edit is returned as it is and
+// nothing is saved), and saves it, unless its dates then overlap another record
+// in its scope (see CreateProgramCost). The read happens after the program's
+// row is locked, so two edits of one record can't both start from the same
+// copy and drop each other's changes.
+func (db *DB) UpdateProgramCost(programID, costID uint, edit func(*models.ProgramCost) error) (*models.ProgramCost, []models.CostConflict, error) {
+	var cost models.ProgramCost
+	var conflicts []models.CostConflict
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockProgram(tx, programID); err != nil {
+			return err
+		}
+		if err := tx.Where("program_id = ?", programID).First(&cost, costID).Error; err != nil {
+			return newCostNotFoundDBError(err, "program cost")
+		}
+		if err := edit(&cost); err != nil {
+			return err
+		}
+		var err error
+		if conflicts, err = findCostConflicts(tx, &cost); err != nil || len(conflicts) > 0 {
+			return err
+		}
+		// Save writes every column, so the other pricing method's columns
+		// are cleared when the method changes.
+		if err := tx.Save(&cost).Error; err != nil {
+			return newUpdateDBError(err, "program costs")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return &cost, conflicts, nil
+}
+
+// lockProgram locks program programID's row until tx ends. Every cost save
+// takes it first, so the saves of one program's records run one at a time and
+// two of them can't both pass the overlap check.
+func lockProgram(tx *gorm.DB, programID uint) error {
+	var program models.Program
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&program, programID).Error; err != nil {
+		return newCostNotFoundDBError(err, "program")
+	}
+	return nil
+}
+
 // findCostConflicts is the live records of cost's program, other than cost,
-// whose dates overlap cost's and whose scope is cost's (see SaveProgramCost),
+// whose dates overlap cost's and whose scope is cost's (see CreateProgramCost),
 // earliest first.
 func findCostConflicts(tx *gorm.DB, cost *models.ProgramCost) ([]models.CostConflict, error) {
 	q := tx.Table("program_costs AS pc").
@@ -135,7 +165,7 @@ func findCostConflicts(tx *gorm.DB, cost *models.ProgramCost) ([]models.CostConf
 		EndDate      time.Time
 	}
 	if err := q.Order("pc.start_date, pc.id").Scan(&rows).Error; err != nil {
-		return nil, err
+		return nil, newGetRecordsDBError(err, "program costs")
 	}
 	conflicts := make([]models.CostConflict, 0, len(rows))
 	for _, row := range rows {
