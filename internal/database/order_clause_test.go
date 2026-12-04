@@ -52,7 +52,7 @@ func TestStoreQueriesIgnoreHostileOrder(t *testing.T) {
 	}{
 		{"programs", func(s *DB, q *models.QueryContext) { _, _ = s.GetPrograms(q) }, "programs.created_at desc"},
 		{"programs overview", func(s *DB, q *models.QueryContext) {
-			_, _ = s.GetProgramsOverviewTable(q, 30, false, "", nil)
+			_, _ = s.GetProgramsOverviewTable(q, 30, false, false, nil)
 		}, "programs.created_at desc"},
 		{"class details", func(s *DB, q *models.QueryContext) { _, _ = s.GetProgramClassDetailsByID(1, q) }, "ps.created_at desc"},
 		{"class outcomes", func(s *DB, q *models.QueryContext) { _, _ = s.GetProgramClassOutcomes(1, q) }, "months.month asc"},

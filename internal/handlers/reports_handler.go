@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/UnlockedLabs/unlocked-contracts/identity"
-	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	"github.com/sirupsen/logrus"
 	"github.com/xuri/excelize/v2"
@@ -44,7 +43,7 @@ func (srv *server) handleGenerateReport(w http.ResponseWriter, r *http.Request, 
 			"start_date cannot be after end_date")
 	}
 
-	if claims.Role == users.FacilityAdmin {
+	if !claims.CanSwitchFacility() {
 		facilityID := claims.FacilityID
 		req.FacilityID = &facilityID
 		// Facility admins are scoped to their own facility; ignore any

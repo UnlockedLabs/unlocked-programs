@@ -2,7 +2,7 @@
   "data": [
     {
       "action": "progclass_history",
-      "admin_username": "facadmin",
+      "admin_username": "deptadmin",
       "attendance_status": null,
       "class_name": null,
       "created_at": "<time>",
@@ -12,7 +12,7 @@
       "old_value": "true",
       "program_classes_history_id": null,
       "session_date": null,
-      "user_id": 8,
+      "user_id": 10,
       "user_username": null
     }
   ],
