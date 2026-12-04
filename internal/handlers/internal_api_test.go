@@ -57,9 +57,42 @@ func TestInternalAPI(t *testing.T) {
 	// The cohort made its class, so the facility has one of each.
 	assert.Equal(t, map[uint]programs.FacilityPrograms{facility.ID: {ActivePrograms: 1, ActiveClasses: 1, Classes: 1, Programs: 1}}, counts)
 
-	for range 2 {
-		require.NoError(t, core.EndEnrollmentsForTransfer(ctx, resident.ID, facility.ID))
+	// The same resident in a class at another facility, which the transfer
+	// out of North must leave alone.
+	south := models.Facility{Name: "South", Timezone: "America/Chicago"}
+	require.NoError(t, srv.store.Create(&south).Error)
+	require.NoError(t, srv.store.Create(&models.FacilitiesPrograms{FacilityID: south.ID, ProgramID: program.ID}).Error)
+	southClass := models.ProgramClassCohort{ProgramID: program.ID, FacilityID: south.ID, Status: models.Active, Description: "Evening", Capacity: 10, StartDt: time.Now()}
+	require.NoError(t, srv.store.Create(&southClass).Error)
+	southEnrollment := models.ProgramClassEnrollment{CohortID: southClass.ID, UserID: resident.ID, EnrollmentStatus: models.Enrolled}
+	require.NoError(t, srv.store.Create(&southEnrollment).Error)
+	enrollment := func(cohortID uint) models.ProgramClassEnrollment {
+		t.Helper()
+		var e models.ProgramClassEnrollment
+		require.NoError(t, srv.store.Where("cohort_id = ? AND user_id = ?", cohortID, resident.ID).Order("id DESC").First(&e).Error)
+		return e
 	}
+
+	// A transfer ends the enrollment on the day it happens, so attendance
+	// and the active counts stop treating it as running (EN-300).
+	before := time.Now().UTC().Add(-time.Second)
+	require.NoError(t, core.EndEnrollmentsForTransfer(ctx, resident.ID, facility.ID))
+	ended := enrollment(class.ID)
+	assert.Equal(t, models.EnrollmentIncompleteTransferred, ended.EnrollmentStatus)
+	require.NotNil(t, ended.EnrollmentEndedAt, "a transfer must set enrollment_ended_at")
+	assert.WithinDuration(t, before, *ended.EnrollmentEndedAt, time.Minute)
+
+	// A retry changes nothing, including the end date.
+	require.NoError(t, core.EndEnrollmentsForTransfer(ctx, resident.ID, facility.ID))
+	again := enrollment(class.ID)
+	require.NotNil(t, again.EnrollmentEndedAt)
+	assert.True(t, ended.EnrollmentEndedAt.Equal(*again.EnrollmentEndedAt), "a retry must not move the end date")
+
+	// The class at the other facility is untouched.
+	other := enrollment(southClass.ID)
+	assert.Equal(t, models.Enrolled, other.EnrollmentStatus)
+	assert.Nil(t, other.EnrollmentEndedAt)
+	require.NoError(t, srv.store.Delete(&other).Error)
 	assert.Equal(t, []models.ProgramEnrollmentStatus{models.EnrollmentIncompleteTransferred}, status())
 
 	enroll()
