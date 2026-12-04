@@ -478,8 +478,6 @@ func (srv *server) handleGetClassesByInstructor(w http.ResponseWriter, r *http.R
 		return newInvalidIdServiceError(fmt.Errorf("instructor ID must be 0 or positive"), "instructor ID")
 	}
 
-	claims := claimsFrom(r)
-
 	startDate := r.URL.Query().Get("start_date")
 	endDate := r.URL.Query().Get("end_date")
 
@@ -487,7 +485,11 @@ func (srv *server) handleGetClassesByInstructor(w http.ResponseWriter, r *http.R
 		return newBadRequestServiceError(nil, "start_date and end_date are required")
 	}
 
-	classes, err := srv.store.GetClassesByInstructor(instructorId, int(claims.FacilityID), startDate, endDate)
+	facilityID, err := requireFacilityID(r)
+	if err != nil {
+		return err
+	}
+	classes, err := srv.store.GetClassesByInstructor(instructorId, int(facilityID), startDate, endDate)
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
@@ -502,6 +504,11 @@ func (srv *server) handleBulkCancelSessions(w http.ResponseWriter, r *http.Reque
 	}
 
 	claims := claimsFrom(r)
+	// An admin who sees every facility cancels at the one they choose.
+	facilityID, err := requireFacilityID(r)
+	if err != nil {
+		return err
+	}
 
 	// Instructors live on program_class_events, not on the cohort (id751 moved the
 	// column), so validate against the same source the instructor picker draws from:
@@ -513,7 +520,7 @@ func (srv *server) handleBulkCancelSessions(w http.ResponseWriter, r *http.Reque
 		err := srv.store.WithContext(r.Context()).
 			Table("users").
 			Where("id = ? AND facility_id = ? AND role IN ? AND deactivated_at IS NULL AND deleted_at IS NULL",
-				req.InstructorID, claims.FacilityID,
+				req.InstructorID, facilityID,
 				[]users.Role{users.FacilityAdmin, users.DepartmentAdmin}).
 			Count(&count).Error
 		if err != nil {
@@ -527,7 +534,7 @@ func (srv *server) handleBulkCancelSessions(w http.ResponseWriter, r *http.Reque
 
 	claimsAdapter := &BulkCancelClaimsAdapter{Claims: claims}
 
-	response, err := srv.store.BulkCancelSessions(&req, int(claims.FacilityID), claimsAdapter)
+	response, err := srv.store.BulkCancelSessions(&req, int(facilityID), claimsAdapter)
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}

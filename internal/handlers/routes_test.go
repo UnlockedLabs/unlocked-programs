@@ -311,20 +311,20 @@ func TestRoutes(t *testing.T) {
 			map[string]any{"description": "d", "funding_type": "Other", "facilities": []uint{w.north.ID}}, http.StatusBadRequest, false},
 		{"program_create_duplicate", facAdmin, http.MethodPost, "/api/programs",
 			map[string]any{"name": "Welding", "description": "d", "funding_type": "Other", "facilities": []uint{w.north.ID}}, http.StatusInternalServerError, false},
-		{"program_update", facAdmin, http.MethodPatch, "/api/programs/5",
+		{"program_update", deptAdmin, http.MethodPatch, "/api/programs/5",
 			map[string]any{
 				"name": "Life Skills", "description": "Everyday skills for re-entry", "funding_type": "Other", "is_active": true,
 				"facilities": []uint{w.north.ID, w.south.ID}, "program_types": []map[string]any{{"program_type": "Re-Entry"}},
 				"credit_types": []map[string]any{{"credit_type": "Participation"}},
 			}, http.StatusOK, false},
-		{"program_update_missing", facAdmin, http.MethodPatch, "/api/programs/999", map[string]any{"name": "x", "facilities": []uint{w.north.ID}}, http.StatusBadRequest, false},
-		{"program_status_archive_blocked", facAdmin, http.MethodPatch, "/api/programs/1/status", map[string]any{"archived_at": "2026-02-01T00:00:00Z"}, http.StatusOK, false},
-		{"program_status_inactive", facAdmin, http.MethodPatch, "/api/programs/5/status", map[string]any{"is_active": false}, http.StatusOK, false},
-		{"program_status_missing", facAdmin, http.MethodPatch, "/api/programs/999/status", map[string]any{"is_active": false}, http.StatusBadRequest, false},
+		{"program_update_missing", deptAdmin, http.MethodPatch, "/api/programs/999", map[string]any{"name": "x", "facilities": []uint{w.north.ID}}, http.StatusBadRequest, false},
+		{"program_status_archive_blocked", deptAdmin, http.MethodPatch, "/api/programs/1/status", map[string]any{"archived_at": "2026-02-01T00:00:00Z"}, http.StatusOK, false},
+		{"program_status_inactive", deptAdmin, http.MethodPatch, "/api/programs/5/status", map[string]any{"is_active": false}, http.StatusOK, false},
+		{"program_status_missing", deptAdmin, http.MethodPatch, "/api/programs/999/status", map[string]any{"is_active": false}, http.StatusBadRequest, false},
 		{"program_history", facAdmin, http.MethodGet, "/api/programs/5/history", nil, http.StatusOK, false},
 		{"program_history_status", facAdmin, http.MethodGet, "/api/programs/5/history?categories=status", nil, http.StatusOK, false},
-		{"program_delete_blocked", facAdmin, http.MethodDelete, "/api/programs/1", nil, http.StatusConflict, false},
-		{"program_delete", facAdmin, http.MethodDelete, "/api/programs/5", nil, http.StatusNoContent, false},
+		{"program_delete_blocked", deptAdmin, http.MethodDelete, "/api/programs/1", nil, http.StatusConflict, false},
+		{"program_delete", deptAdmin, http.MethodDelete, "/api/programs/5", nil, http.StatusNoContent, false},
 		{"programs_after_changes", facAdmin, http.MethodGet, "/api/programs?per_page=50", nil, http.StatusOK, false},
 
 		// Classes (the tier above cohorts)
@@ -568,9 +568,9 @@ func TestRouteAccess(t *testing.T) {
 		{http.MethodGet, "/api/programs/1/archive-check", "", admin, true},
 		{http.MethodGet, "/api/programs/1/delete-check", "", admin, true},
 		{http.MethodPost, "/api/programs", "", admin, true},
-		{http.MethodDelete, "/api/programs/1", "", admin, true},
-		{http.MethodPatch, "/api/programs/1/status", "", admin, true},
-		{http.MethodPatch, "/api/programs/1", "", admin, true},
+		{http.MethodDelete, "/api/programs/2", "/api/programs/1", adminAtFacility, true},
+		{http.MethodPatch, "/api/programs/2/status", "/api/programs/1/status", adminAtFacility, true},
+		{http.MethodPatch, "/api/programs/2", "/api/programs/1", adminAtFacility, true},
 		{http.MethodGet, "/api/programs/csv", "/api/programs/csv?all=true", deptAdminForAll, true},
 		{http.MethodGet, "/api/programs/1/costs", "", deptAdminOnly, true},
 		{http.MethodGet, "/api/programs/1/costs/1", "", deptAdminOnly, true},
@@ -1045,7 +1045,7 @@ func TestRoutePermissions(t *testing.T) {
 		{"a view grant can view", as(w.claims(w.facAdmin), viewOnly), http.MethodGet, "/api/programs/1", "", http.StatusOK},
 		{"a view grant can't add", as(w.claims(w.facAdmin), viewOnly), http.MethodPost, "/api/programs", permissions.Add, http.StatusForbidden},
 		{"a view grant can't delete", as(w.claims(w.deptAdmin), viewOnly), http.MethodDelete, "/api/programs/1", permissions.Delete, http.StatusForbidden},
-		{"an add grant can't edit", as(w.claims(w.facAdmin), canAdd), http.MethodPatch, "/api/programs/1/status", permissions.Edit, http.StatusForbidden},
+		{"an add grant can't edit", as(w.claims(w.facAdmin), canAdd), http.MethodPatch, "/api/programs/2/status", permissions.Edit, http.StatusForbidden},
 		{"an add grant can add", as(w.claims(w.facAdmin), canAdd), http.MethodPost, "/api/programs", "", http.StatusBadRequest},
 		{"another screen's grant doesn't count", as(w.claims(w.facAdmin), allButPrograms), http.MethodGet, "/api/programs/1", permissions.View, http.StatusForbidden},
 		{"a screen still off isn't checked", as(w.claims(w.facAdmin), none), http.MethodGet, "/api/rooms", "", http.StatusOK},
@@ -1414,13 +1414,7 @@ func TestHideAttendance(t *testing.T) {
 func TestAdminLocationsHoldNoPrograms(t *testing.T) {
 	ts, client, srv, lms := newRouteTest(t)
 	w := seedPrograms(t, srv.store, lms)
-	office := &models.Facility{Name: "Central Office", Timezone: "America/Chicago", LocationType: users.Admin}
-	require.NoError(t, srv.store.Create(office).Error)
-	officeAdmin := &models.User{Username: "officeadmin", NameFirst: "Test", NameLast: "User", Role: users.FacilityAdmin,
-		Email: "officeadmin@example.com", FacilityID: office.ID}
-	require.NoError(t, srv.store.Create(officeAdmin).Error)
-	claims := w.claims(officeAdmin)
-	claims.LocationType = users.Admin
+	office, claims := newOfficeAdmin(t, srv, w)
 
 	at := func(path string, facility uint) string { return fmt.Sprintf("%s?facility_id=%d", path, facility) }
 	program := func(name string, facilities ...uint) map[string]any {
@@ -1444,7 +1438,6 @@ func TestAdminLocationsHoldNoPrograms(t *testing.T) {
 		{"class at an A location", http.MethodPost, at("/api/classes", office.ID), class, false},
 		{"program at an institution", http.MethodPost, "/api/programs", program("Gardening", w.north.ID), true},
 		{"program at an A location", http.MethodPost, "/api/programs", program("Cooking", w.north.ID, office.ID), false},
-		{"program at the caller's own A location", http.MethodPost, "/api/programs", program("Painting"), false},
 		{"program moved to an A location", http.MethodPatch, "/api/programs/1", program("Adult Literacy", w.north.ID, office.ID), false},
 	}
 	for _, tt := range tests {
@@ -1481,4 +1474,167 @@ func TestAdminLocationsHoldNoPrograms(t *testing.T) {
 		require.Contains(t, institutionIDs, w.north.ID)
 		require.NotContains(t, institutionIDs, office.ID, "Canvas classes by facility")
 	})
+}
+
+// newOfficeAdmin adds a Central Office A location with an admin there, whose
+// claims see every facility.
+func newOfficeAdmin(t *testing.T, srv *server, w programsWorld) (*models.Facility, *identity.Claims) {
+	t.Helper()
+	office := &models.Facility{Name: "Central Office", Timezone: "America/Chicago", LocationType: users.Admin}
+	require.NoError(t, srv.store.Create(office).Error)
+	officeAdmin := &models.User{Username: "officeadmin", NameFirst: "Test", NameLast: "User", Role: users.FacilityAdmin,
+		Email: "officeadmin@example.com", FacilityID: office.ID}
+	require.NoError(t, srv.store.Create(officeAdmin).Error)
+	claims := w.claims(officeAdmin)
+	claims.LocationType = users.Admin
+	return office, claims
+}
+
+// An admin at an A location has the facility admin role but sees every
+// facility, so they get what a department admin gets, not what their own
+// location, which holds no programs, would give.
+func TestAdminLocationAdminsSeeEveryFacility(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	_, office := newOfficeAdmin(t, srv, w)
+	dept := w.claims(w.deptAdmin)
+	report := func(body map[string]any) map[string]any {
+		body["format"] = "csv"
+		body["start_date"] = "2026-01-01T00:00:00Z"
+		body["end_date"] = "2026-06-30T00:00:00Z"
+		return body
+	}
+	// The programs table and the facility comparison read with Postgres-only
+	// SQL, so on SQLite both admins get its error; the comparison still shows
+	// the A admin's facilities reach the query rather than being dropped.
+	tests := []struct {
+		name         string
+		method       string
+		path         string
+		body         any
+		postgresOnly bool
+	}{
+		{"program stats", http.MethodGet, "/api/programs/stats", nil, false},
+		{"a South resident's attendance export", http.MethodGet, fmt.Sprintf("/api/program-users/%d/attendance-export", w.southResident.ID), nil, false},
+		{"a statewide report", http.MethodPost, "/api/reports/generate", report(map[string]any{"type": "program_outcomes", "class_status": "All"}), false},
+		{"a facility comparison", http.MethodPost, "/api/reports/generate", report(map[string]any{"type": "facility_comparison", "facility_ids": []uint{w.north.ID, w.south.ID}}), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := call(t, ts, client, dept, tt.method, tt.path, tt.body)
+			if !tt.postgresOnly {
+				require.Equal(t, http.StatusOK, want.status, want.body)
+			}
+			got := call(t, ts, client, office, tt.method, tt.path, tt.body)
+			require.Equal(t, want, got)
+		})
+	}
+	t.Run("a department admin can be made a class's instructor", func(t *testing.T) {
+		resp := call(t, ts, client, office, http.MethodPatch, "/api/program-classes/1/events/1",
+			map[string]any{"date": "2026-02-09", "instructor_id": w.deptAdmin.ID})
+		require.Equal(t, http.StatusOK, resp.status, resp.body)
+	})
+}
+
+// Admins who see every facility cancel an instructor's sessions, and list
+// their classes, at the facility they choose; their own facility may hold
+// none. An admin at an institution acts at their own, whatever they send.
+func TestBulkCancelAtChosenFacility(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	_, office := newOfficeAdmin(t, srv, w)
+	classes := func(instructor *models.User, facility string) string {
+		return fmt.Sprintf("/api/instructors/%d/classes?start_date=2026-01-01&end_date=2026-01-31%s", instructor.ID, facility)
+	}
+	cancel := func(instructor *models.User) map[string]any {
+		return map[string]any{"instructorId": instructor.ID, "startDate": "2026-01-01", "endDate": "2026-01-31", "reason": "Instructor out sick"}
+	}
+	north := fmt.Sprintf("&facility_id=%d", w.north.ID)
+
+	t.Run("an A admin must choose a facility", func(t *testing.T) {
+		resp := call(t, ts, client, office, http.MethodGet, classes(w.instructor, ""), nil)
+		require.Equal(t, http.StatusBadRequest, resp.status, resp.body)
+		resp = call(t, ts, client, office, http.MethodPost, "/api/program-classes/bulk-cancel", cancel(w.instructor))
+		require.Equal(t, http.StatusBadRequest, resp.status, resp.body)
+	})
+	t.Run("an A admin lists the classes at the chosen facility", func(t *testing.T) {
+		want := call(t, ts, client, w.claims(w.facAdmin), http.MethodGet, classes(w.instructor, ""), nil)
+		require.Equal(t, http.StatusOK, want.status, want.body)
+		require.Contains(t, want.body, "Reading 101")
+		require.Equal(t, want, call(t, ts, client, office, http.MethodGet, classes(w.instructor, north), nil))
+	})
+	t.Run("an institution admin's choice is ignored", func(t *testing.T) {
+		resp := call(t, ts, client, w.claims(w.southAdmin), http.MethodGet,
+			classes(w.southAdmin, fmt.Sprintf("&facility_id=%d", w.north.ID)), nil)
+		require.Equal(t, http.StatusOK, resp.status, resp.body)
+		require.Contains(t, resp.body, "Reading South")
+	})
+	// Cancelling writes with Postgres-only SQL, so these dates have no
+	// sessions: what's checked is that the instructor is found at the chosen
+	// facility.
+	t.Run("an A admin cancels at the chosen facility", func(t *testing.T) {
+		body := cancel(w.instructor)
+		body["startDate"], body["endDate"] = "2030-01-01", "2030-01-31"
+		resp := call(t, ts, client, office, http.MethodPost, fmt.Sprintf("/api/program-classes/bulk-cancel?facility_id=%d", w.north.ID), body)
+		require.Equal(t, http.StatusOK, resp.status, resp.body)
+	})
+}
+
+// An institution admin manages only programs offered at their facility alone;
+// a program shared with other facilities is read-only to them. Admins who see
+// every facility choose where a program is offered.
+func TestProgramsSharedWithOtherFacilitiesAreReadOnly(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	_, office := newOfficeAdmin(t, srv, w)
+	facAdmin, deptAdmin := w.claims(w.facAdmin), w.claims(w.deptAdmin)
+	program := func(name string, facilities ...uint) map[string]any {
+		body := map[string]any{
+			"name": name, "description": "d", "funding_type": "Other", "is_active": true,
+			"program_types": []map[string]any{{"program_type": "Life_Skills"}},
+			"credit_types":  []map[string]any{{"credit_type": "Participation"}},
+		}
+		if facilities != nil {
+			body["facilities"] = facilities
+		}
+		return body
+	}
+	tests := []struct {
+		name   string
+		claims *identity.Claims
+		method string
+		path   string
+		body   any
+		status int
+	}{
+		{"an institution admin edits a program offered only at their facility", facAdmin, http.MethodPatch, "/api/programs/2", program("Welding"), http.StatusOK},
+		{"an institution admin can't share their program", facAdmin, http.MethodPatch, "/api/programs/2", program("Welding", w.north.ID, w.south.ID), http.StatusForbidden},
+		{"an institution admin can't edit a shared program", facAdmin, http.MethodPatch, "/api/programs/1", program("Adult Literacy", w.north.ID), http.StatusUnauthorized},
+		{"an institution admin can't change a shared program's status", facAdmin, http.MethodPatch, "/api/programs/1/status", map[string]any{"is_active": false}, http.StatusUnauthorized},
+		{"an institution admin can't delete a shared program", facAdmin, http.MethodDelete, "/api/programs/1", nil, http.StatusUnauthorized},
+		{"an institution admin can't edit another facility's program", facAdmin, http.MethodPatch, "/api/programs/4", program("South Only"), http.StatusUnauthorized},
+		{"an institution admin creates at their own facility", facAdmin, http.MethodPost, "/api/programs", program("Gardening"), http.StatusCreated},
+		{"an institution admin can't create elsewhere", facAdmin, http.MethodPost, "/api/programs", program("Cooking", w.south.ID), http.StatusForbidden},
+		{"an institution admin can't create a shared program", facAdmin, http.MethodPost, "/api/programs", program("Baking", w.north.ID, w.south.ID), http.StatusForbidden},
+		{"an A admin must choose a facility", office, http.MethodPost, "/api/programs", program("Painting"), http.StatusBadRequest},
+		{"an A admin can't take every facility away", office, http.MethodPatch, "/api/programs/1", program("Adult Literacy"), http.StatusBadRequest},
+		{"an A admin edits a shared program", office, http.MethodPatch, "/api/programs/1", program("Adult Literacy", w.north.ID, w.south.ID), http.StatusOK},
+		{"a department admin edits a shared program", deptAdmin, http.MethodPatch, "/api/programs/1/status", map[string]any{"is_active": true}, http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := call(t, ts, client, tt.claims, tt.method, tt.path, tt.body)
+			require.Equal(t, tt.status, resp.status, resp.body)
+		})
+	}
+	offeredAt := func(program string) []uint {
+		var ids []uint
+		require.NoError(t, srv.store.Table("facilities_programs").
+			Where("program_id = (SELECT id FROM programs WHERE name = ?) AND deleted_at IS NULL", program).
+			Order("facility_id").Pluck("facility_id", &ids).Error)
+		return ids
+	}
+	require.Equal(t, []uint{w.north.ID}, offeredAt("Welding"), "an edit without facilities keeps the program where it was")
+	require.Equal(t, []uint{w.north.ID}, offeredAt("Gardening"))
+	require.Equal(t, []uint{w.north.ID, w.south.ID}, offeredAt("Adult Literacy"))
 }

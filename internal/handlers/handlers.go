@@ -32,9 +32,9 @@ func (srv *server) routes() []route {
 		{Pattern: "GET /api/programs/{id}/archive-check", Handler: handle(srv.handleGetProgramArchiveCheck), Access: admin, Features: prog, Screen: permissions.Programs, Action: permissions.View},
 		{Pattern: "GET /api/programs/{id}/delete-check", Handler: handle(srv.handleGetProgramDeleteCheck), Access: admin, Features: prog, Screen: permissions.Programs, Action: permissions.View},
 		{Pattern: "POST /api/programs", Handler: handle(srv.handleCreateProgram), Access: admin, Features: prog, Screen: permissions.Programs, Action: permissions.Add},
-		{Pattern: "DELETE /api/programs/{id}", Handler: handle(srv.handleDeleteProgram), Access: admin, Features: prog, Screen: permissions.Programs, Action: permissions.Delete},
-		{Pattern: "PATCH /api/programs/{id}/status", Handler: handle(srv.handleUpdateProgramStatus), Access: admin, Features: prog, Screen: permissions.Programs, Action: permissions.Edit},
-		{Pattern: "PATCH /api/programs/{id}", Handler: handle(srv.handleUpdateProgram), Access: admin, Features: prog, Screen: permissions.Programs, Action: permissions.Edit},
+		{Pattern: "DELETE /api/programs/{id}", Handler: handle(srv.handleDeleteProgram), Access: admin, Allow: srv.programOnlyAtOwnFacility, Features: prog, Screen: permissions.Programs, Action: permissions.Delete},
+		{Pattern: "PATCH /api/programs/{id}/status", Handler: handle(srv.handleUpdateProgramStatus), Access: admin, Allow: srv.programOnlyAtOwnFacility, Features: prog, Screen: permissions.Programs, Action: permissions.Edit},
+		{Pattern: "PATCH /api/programs/{id}", Handler: handle(srv.handleUpdateProgram), Access: admin, Allow: srv.programOnlyAtOwnFacility, Features: prog, Screen: permissions.Programs, Action: permissions.Edit},
 		{Pattern: "GET /api/programs/csv", Handler: handle(srv.handleExportProgramCSV), Access: admin, Allow: deptAdminForAll, Features: prog, Screen: permissions.Programs, Action: permissions.View},
 
 		// Costs, for department and system admins only (EN-342)
@@ -250,6 +250,23 @@ func (srv *server) classesInFacility(r *http.Request, claims *identity.Claims) b
 		Table("program_class_cohorts").
 		Where("id IN (?) AND facility_id = ?", classIDs, claims.FacilityID).
 		Count(&count).Error == nil && count == int64(len(classIDs))
+}
+
+// programOnlyAtOwnFacility passes admins who see every facility, and an
+// institution admin when the program in the path is offered at their facility
+// and nowhere else: a program shared with other facilities is read-only to
+// them.
+func (srv *server) programOnlyAtOwnFacility(r *http.Request, claims *identity.Claims) bool {
+	if claims.CanSwitchFacility() {
+		return true
+	}
+	var facilityIDs []uint
+	err := srv.store.WithContext(r.Context()).
+		Table("facilities_programs").
+		Where("program_id = ? AND deleted_at IS NULL", r.PathValue("id")).
+		Distinct().
+		Pluck("facility_id", &facilityIDs).Error
+	return err == nil && len(facilityIDs) == 1 && facilityIDs[0] == claims.FacilityID
 }
 
 // programInFacility passes when the program_id in the path is offered at the

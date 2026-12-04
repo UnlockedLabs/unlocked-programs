@@ -13,7 +13,6 @@ import (
 	"github.com/UnlockedLabs/unlocked-contracts/features"
 	"github.com/UnlockedLabs/unlocked-contracts/permissions"
 	"github.com/UnlockedLabs/unlocked-contracts/providerplatforms"
-	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	log "github.com/sirupsen/logrus"
 )
@@ -224,7 +223,7 @@ func (srv *server) handleExportResidentAttendanceCSV(w http.ResponseWriter, r *h
 		return newDatabaseServiceError(err)
 	}
 
-	if claims.Role == users.FacilityAdmin && user.FacilityID != claims.FacilityID {
+	if !claims.CanSwitchFacility() && user.FacilityID != claims.FacilityID {
 		return newUnauthorizedServiceError()
 	}
 
