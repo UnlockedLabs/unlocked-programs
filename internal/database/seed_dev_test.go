@@ -20,14 +20,6 @@ import (
 // enrolled.
 func TestSeedDev(t *testing.T) {
 	db := testutil.NewDB(t)
-	// The sample sessions have no instructor, which Postgres allows: the
-	// model's not-null tag would make SQLite refuse them, so the table is
-	// Postgres's.
-	require.NoError(t, db.Migrator().DropTable(&models.ProgramClassEvent{}))
-	require.NoError(t, db.Exec(`CREATE TABLE program_class_events (
-		id INTEGER PRIMARY KEY, cohort_id INTEGER NOT NULL, duration TEXT NOT NULL, recurrence_rule TEXT NOT NULL,
-		created_at DATETIME, updated_at DATETIME, deleted_at DATETIME, create_user_id INTEGER, update_user_id INTEGER,
-		room_id INTEGER NOT NULL, instructor_id INTEGER, reason TEXT, is_cancelled BOOLEAN NOT NULL DEFAULT false)`).Error)
 	count := func(model any) int64 {
 		t.Helper()
 		var n int64

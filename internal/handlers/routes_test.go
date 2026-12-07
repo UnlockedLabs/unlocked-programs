@@ -1438,6 +1438,8 @@ func TestAdminLocationsHoldNoPrograms(t *testing.T) {
 		{"class at an A location", http.MethodPost, at("/api/classes", office.ID), class, false},
 		{"program at an institution", http.MethodPost, "/api/programs", program("Gardening", w.north.ID), true},
 		{"program at an A location", http.MethodPost, "/api/programs", program("Cooking", w.north.ID, office.ID), false},
+		{"program at a facility that doesn't exist", http.MethodPost, "/api/programs", program("Painting", w.north.ID, 9999), false},
+		{"room at a facility that doesn't exist", http.MethodPost, at("/api/rooms", 9999), map[string]any{"name": "Room Nowhere"}, false},
 		{"program moved to an A location", http.MethodPatch, "/api/programs/1", program("Adult Literacy", w.north.ID, office.ID), false},
 	}
 	for _, tt := range tests {

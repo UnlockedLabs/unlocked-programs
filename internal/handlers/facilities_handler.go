@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/UnlockedLabs/unlocked-contracts/users"
@@ -19,17 +20,22 @@ func (srv *server) handleGetRooms(w http.ResponseWriter, r *http.Request, log sL
 	return writeJsonResponse(w, http.StatusOK, rooms)
 }
 
-// requireInstitutions refuses any facility that isn't an institution:
-// programs, classes and rooms belong to institutions, and an A location, such
-// as Central Office, holds only staff.
+// requireInstitutions refuses any facility that isn't an institution, or
+// doesn't exist: programs, classes and rooms belong to institutions, and an A
+// location, such as Central Office, holds only staff.
 func (srv *server) requireInstitutions(ids ...uint) error {
+	ids = slices.Compact(slices.Sorted(slices.Values(ids)))
 	facilities, err := srv.store.GetFacilitiesByIDs(ids)
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
+	refused := newBadRequestServiceError(nil, "Programs, classes and rooms can only be at an institution")
+	if len(facilities) != len(ids) {
+		return refused
+	}
 	for _, f := range facilities {
 		if f.LocationType != users.Institution {
-			return newBadRequestServiceError(nil, "Programs, classes and rooms can only be at an institution")
+			return refused
 		}
 	}
 	return nil
