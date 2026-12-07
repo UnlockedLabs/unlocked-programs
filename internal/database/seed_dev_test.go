@@ -9,12 +9,15 @@ import (
 	"github.com/UnlockedLabs/unlocked-programs/internal/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/teambition/rrule-go"
 )
 
 // The sample data is for core's residents only, each at their own
 // institution, and every row points at rows that exist. Classes are
-// Completed, Active and Scheduled, and attendance is only for sessions held
-// while the resident was enrolled.
+// Completed, Active and Scheduled, each cohort is taught by an active admin
+// at its institution, no room or instructor is booked twice in the same weekly
+// slot, and attendance is only for sessions held while the resident was
+// enrolled.
 func TestSeedDev(t *testing.T) {
 	db := testutil.NewDB(t)
 	// The sample sessions have no instructor, which Postgres allows: the
@@ -49,6 +52,18 @@ func TestSeedDev(t *testing.T) {
 	require.NoError(t, db.Delete(&people[3]).Error)
 	residentFacility := map[uint]uint{people[1].ID: facilities[0].ID, people[2].ID: facilities[1].ID}
 	batchUserID := people[4].ID
+
+	require.ErrorContains(t, seedDev(t.Context(), db, time.Now()), "no admin at BCF")
+	gone := time.Now()
+	admins := []models.User{
+		{Username: "bcfteach", Email: "bcfteach@x", Role: users.FacilityAdmin, FacilityID: facilities[0].ID},
+		{Username: "bcfteach2", Email: "bcfteach2@x", Role: users.FacilityAdmin, FacilityID: facilities[0].ID},
+		{Username: "potositeach", Email: "potositeach@x", Role: users.FacilityAdmin, FacilityID: facilities[1].ID},
+		{Username: "potosiold", Email: "potosiold@x", Role: users.FacilityAdmin, FacilityID: facilities[1].ID, DeactivatedAt: &gone},
+		{Username: "officeadmin", Email: "officeadmin@x", Role: users.FacilityAdmin, FacilityID: office.ID},
+	}
+	require.NoError(t, db.Create(&admins).Error)
+	teachesAt := map[uint]uint{admins[0].ID: facilities[0].ID, admins[1].ID: facilities[0].ID, admins[2].ID: facilities[1].ID}
 
 	// A failure partway through adds nothing.
 	require.NoError(t, db.Migrator().RenameTable("program_class_events", "events_away"))
@@ -95,6 +110,8 @@ func TestSeedDev(t *testing.T) {
 		var class models.ProgramClass
 		require.NoError(t, db.First(&class, c.ClassID).Error)
 		assert.Equal(t, c.FacilityID, class.FacilityID, "cohort %d is at its class's facility", c.ID)
+		require.NotNil(t, c.CreditHours, "cohort %d has credit hours", c.ID)
+		assert.Equal(t, *class.CreditHours, *c.CreditHours, "cohort %d has its class's credit hours", c.ID)
 		assert.NotEqual(t, office.ID, c.FacilityID, "cohort %d is at an institution", c.ID)
 	}
 	if len(cohorts) >= 3 {
@@ -155,6 +172,39 @@ func TestSeedDev(t *testing.T) {
 		assert.Equal(t, want, c.CreditType)
 	}
 
+	var sessions []models.ProgramClassEvent
+	require.NoError(t, db.Find(&sessions).Error)
+	assert.Len(t, sessions, len(cohorts), "one weekly schedule per cohort")
+	facilityZone := map[uint]string{facilities[0].ID: facilities[0].Timezone, facilities[1].ID: facilities[1].Timezone}
+	type booking struct {
+		id   uint
+		day  rrule.Weekday
+		hour int
+	}
+	roomBooked, instructorBooked := map[booking]bool{}, map[booking]bool{}
+	for _, e := range sessions {
+		cohort := cohortsByID[e.CohortID]
+		require.NotNil(t, e.InstructorID, "cohort %d has an instructor", cohort.ID)
+		assert.Equal(t, cohort.FacilityID, teachesAt[*e.InstructorID], "cohort %d is taught by an active admin at its facility", cohort.ID)
+		require.NotNil(t, e.RoomID)
+		var room models.Room
+		require.NoError(t, db.First(&room, *e.RoomID).Error)
+		assert.Equal(t, cohort.FacilityID, room.FacilityID, "cohort %d meets at its facility", cohort.ID)
+		rule, err := rrule.StrToRRule(e.RecurrenceRule)
+		require.NoError(t, err)
+		loc, err := time.LoadLocation(facilityZone[cohort.FacilityID])
+		require.NoError(t, err)
+		start := rule.OrigOptions.Dtstart.In(loc)
+		assert.Zero(t, start.Minute(), "cohort %d starts on the hour", cohort.ID)
+		assert.True(t, start.Hour() >= 8 && start.Hour() <= 15, "cohort %d starts between 8am and 3pm, not %d", cohort.ID, start.Hour())
+		for _, d := range rule.OrigOptions.Byweekday {
+			r, i := booking{*e.RoomID, d, start.Hour()}, booking{*e.InstructorID, d, start.Hour()}
+			assert.False(t, roomBooked[r], "room %d is booked once on %s at %d", *e.RoomID, d, start.Hour())
+			assert.False(t, instructorBooked[i], "instructor %d is booked once on %s at %d", *e.InstructorID, d, start.Hour())
+			roomBooked[r], instructorBooked[i] = true, true
+		}
+	}
+
 	enrollmentOf := map[[2]uint]models.ProgramClassEnrollment{}
 	for _, e := range enrollments {
 		enrollmentOf[[2]uint{e.UserID, e.CohortID}] = e
@@ -167,13 +217,14 @@ func TestSeedDev(t *testing.T) {
 	}
 	var attendance []models.ProgramClassEventAttendance
 	require.NoError(t, db.Find(&attendance).Error)
-	// Sessions are dated in the cohort's time zone, which is now's.
-	day := func(t time.Time) string { return t.In(now.Location()).Format("2006-01-02") }
-	today := day(now)
 	for _, a := range attendance {
 		e, enrolled := enrollmentOf[[2]uint{a.UserID, cohortOfEvent[a.EventID]}]
 		require.True(t, enrolled, "attendance %d is for a resident enrolled in the class", a.ID)
-		assert.LessOrEqual(t, a.Date, today, "attendance %d is for a session already held", a.ID)
+		// Sessions are dated in the facility's time zone.
+		loc, err := time.LoadLocation(facilityZone[cohortsByID[e.CohortID].FacilityID])
+		require.NoError(t, err)
+		day := func(t time.Time) string { return t.In(loc).Format("2006-01-02") }
+		assert.LessOrEqual(t, a.Date, day(now), "attendance %d is for a session already held", a.ID)
 		require.NotNil(t, e.EnrolledAt)
 		assert.GreaterOrEqual(t, a.Date, day(*e.EnrolledAt), "attendance %d is after the resident enrolled", a.ID)
 		if e.EnrollmentEndedAt != nil {
