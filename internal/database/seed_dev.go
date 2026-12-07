@@ -16,9 +16,9 @@ import (
 )
 
 // SeedDev fills a local database with sample Programs data for core's
-// facilities and residents: rooms, 7 programs offered at every facility, their
-// classes and weekly sessions, and each resident's enrollments, completions
-// and attendance. It moved from core's dev seeder (`make seed`), which runs it
+// institutions and residents: rooms, 7 programs offered at every institution,
+// their classes and weekly sessions, and each resident's enrollments,
+// completions and attendance. It moved from core's dev seeder (`make seed`), which runs it
 // after adding core's facilities and users. A failed run adds nothing.
 func (db *DB) SeedDev(ctx context.Context) error {
 	if err := seedDev(ctx, db.DB, time.Now()); err != nil {
@@ -59,16 +59,29 @@ var (
 	sampleCreditTypes   = []models.CreditType{models.Completion, models.EarnedTime, models.Education, models.Participation}
 	sampleCreditHours   = []int64{5, 10, 15, 20}
 	sampleCapacities    = []int64{15, 25, 30, 35, 40, 45}
-	// An enrollment that isn't Enrolled has one of these.
-	sampleEndedStatuses = []models.ProgramEnrollmentStatus{
-		models.EnrollmentCancelled,
+	// An enrollment in a class that has started ends early with one of these.
+	sampleDroppedStatuses = []models.ProgramEnrollmentStatus{
+		models.EnrollmentIncompleteWithdrawn,
+		models.EnrollmentIncompleteDropped,
+	}
+	// An enrollment in a class that has ended has one of these, Completed
+	// most often.
+	sampleFinishedStatuses = []models.ProgramEnrollmentStatus{
+		models.EnrollmentCompleted,
+		models.EnrollmentCompleted,
 		models.EnrollmentCompleted,
 		models.EnrollmentIncompleteWithdrawn,
 		models.EnrollmentIncompleteDropped,
 		models.EnrollmentIncompleteFailedToComplete,
 		models.EnrollmentIncompleteTransferred,
 	}
-	sampleAttendance = []models.Attendance{models.Present, models.Absent_Excused, models.Absent_Unexcused}
+	// Most residents are present at most sessions. A struggling one is
+	// mostly absent without excuse, which makes the class an attendance
+	// concern.
+	sampleAttendance           = []models.Attendance{models.Present, models.Present, models.Present, models.Present, models.Present, models.Present, models.Present, models.Present, models.Absent_Excused, models.Absent_Unexcused}
+	sampleStrugglingAttendance = []models.Attendance{models.Present, models.Present, models.Absent_Excused, models.Absent_Unexcused, models.Absent_Unexcused, models.Absent_Unexcused}
+	// Each cohort a class gets takes the next of these, so every status shows.
+	sampleCohortStatuses = []models.ClassStatus{models.Completed, models.Active, models.Scheduled}
 )
 
 // devUser is a core user the sample data is for.
@@ -81,8 +94,9 @@ type devUser struct {
 // nothing.
 func seedDev(ctx context.Context, db *gorm.DB, now time.Time) error {
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Programs, classes and rooms belong to institutions only.
 		var facilities []models.Facility
-		if err := tx.Order("id").Find(&facilities).Error; err != nil {
+		if err := tx.Where("location_type = ?", users.Institution).Order("id").Find(&facilities).Error; err != nil {
 			return fmt.Errorf("find facilities: %w", err)
 		}
 		var residents []devUser
@@ -90,7 +104,7 @@ func seedDev(ctx context.Context, db *gorm.DB, now time.Time) error {
 			return fmt.Errorf("find residents: %w", err)
 		}
 		if len(facilities) == 0 || len(residents) == 0 {
-			return errors.New("no facilities or residents: run core's seeder first")
+			return errors.New("no institutions or residents: run core's seeder first")
 		}
 		var batchUserID uint
 		if err := tx.Table("users").Select("id").Where("username = ?", "system_batch").Limit(1).Scan(&batchUserID).Error; err != nil {
@@ -122,16 +136,32 @@ func seedDev(ctx context.Context, db *gorm.DB, now time.Time) error {
 		if err := tx.Where("cohort_id IN ?", cohortIDs).Find(&events).Error; err != nil {
 			return fmt.Errorf("find sessions: %w", err)
 		}
+		eventsByCohort := make(map[uint][]models.ProgramClassEvent, len(cohorts))
+		for _, e := range events {
+			eventsByCohort[e.CohortID] = append(eventsByCohort[e.CohortID], e)
+		}
+		// About a third of the active cohorts have no attendance taken at
+		// their latest session, so missing attendance shows.
+		attendanceTakenUntil := make(map[uint]time.Time, len(cohorts))
+		for _, c := range cohorts {
+			attendanceTakenUntil[c.ID] = now
+			if c.Status == models.Active && rand.Intn(3) == 0 {
+				attendanceTakenUntil[c.ID] = latestSession(eventsByCohort[c.ID], now)
+			}
+		}
 		facilityNames := make(map[uint]string, len(facilities))
 		for _, f := range facilities {
 			facilityNames[f.ID] = f.Name
 		}
 		for _, user := range residents {
-			if err := seedEnrollments(tx, user, cohorts, facilityNames[user.FacilityID], adminEmail); err != nil {
+			enrollments, err := seedEnrollments(tx, user, cohorts, facilityNames[user.FacilityID], adminEmail, now)
+			if err != nil {
 				return err
 			}
-			if err := seedAttendance(tx, user, events, now); err != nil {
-				return err
+			for _, e := range enrollments {
+				if err := seedAttendance(tx, e, eventsByCohort[e.CohortID], attendanceTakenUntil[e.CohortID]); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -139,10 +169,9 @@ func seedDev(ctx context.Context, db *gorm.DB, now time.Time) error {
 }
 
 // seedClasses adds the rooms, then 7 different programs offered at every
-// facility, each with a program type, a credit type and up to 3 classes per
-// facility, 1 to 3 cohorts per class, and the cohorts' weekly sessions. Every
-// cohort is Scheduled, starting two weeks or more from now and running 20 to
-// 35 days.
+// institution, each with a program type, a credit type and up to 3 classes per
+// institution, 1 to 3 cohorts per class, and the cohorts' weekly sessions. The
+// cohorts are Completed, Active and Scheduled in turn.
 func seedClasses(tx *gorm.DB, facilities []models.Facility, now time.Time) ([]models.ProgramClassCohort, error) {
 	rooms := make(map[uint][]models.Room, len(facilities))
 	for _, f := range facilities {
@@ -183,7 +212,7 @@ func seedClasses(tx *gorm.DB, facilities []models.Facility, now time.Time) ([]mo
 				return nil, fmt.Errorf("offer program %d at facility %d: %w", program.ID, f.ID, err)
 			}
 			for range rand.Intn(4) {
-				classCohorts, err := seedClass(tx, program, sample, f.ID, rooms[f.ID], now)
+				classCohorts, err := seedClass(tx, program, sample, f.ID, rooms[f.ID], len(cohorts), now)
 				if err != nil {
 					return nil, err
 				}
@@ -195,9 +224,10 @@ func seedClasses(tx *gorm.DB, facilities []models.Facility, now time.Time) ([]mo
 }
 
 // seedClass adds one class of program at a facility, with 1 to 3 cohorts and
-// their sessions. A third of the classes get their own credit type, so both
-// the inherited and the overriding credit type show up.
-func seedClass(tx *gorm.DB, program models.Program, sample sampleProgram, facilityID uint, rooms []models.Room, now time.Time) ([]models.ProgramClassCohort, error) {
+// their sessions. The first cohort takes the status after the one the
+// cohortsSoFar-th cohort took. A third of the classes get their own credit
+// type, so both the inherited and the overriding credit type show up.
+func seedClass(tx *gorm.DB, program models.Program, sample sampleProgram, facilityID uint, rooms []models.Room, cohortsSoFar int, now time.Time) ([]models.ProgramClassCohort, error) {
 	class := models.ProgramClass{
 		Name:        program.Name,
 		Description: models.NilIfBlank(sample.description),
@@ -216,13 +246,13 @@ func seedClass(tx *gorm.DB, program models.Program, sample sampleProgram, facili
 	}
 	var cohorts []models.ProgramClassCohort
 	for c := range rand.Intn(3) + 1 {
-		startDt := now.AddDate(0, 0, 14+7*c)
-		endDt := startDt.AddDate(0, 0, 20+5*rand.Intn(4))
+		status := sampleCohortStatuses[(cohortsSoFar+c)%len(sampleCohortStatuses)]
+		startDt, endDt := cohortDates(status, c, now)
 		cohort := models.ProgramClassCohort{
 			ClassID:     class.ID,
 			Capacity:    sampleCapacities[rand.Intn(len(sampleCapacities))],
 			Description: sample.description,
-			Status:      models.Scheduled,
+			Status:      status,
 			StartDt:     startDt,
 			EndDt:       &endDt,
 			FacilityID:  facilityID,
@@ -240,6 +270,22 @@ func seedClass(tx *gorm.DB, program models.Program, sample sampleProgram, facili
 		cohorts = append(cohorts, cohort)
 	}
 	return cohorts, nil
+}
+
+// cohortDates is when a class's c-th cohort with this status runs. A Completed
+// one ended weeks ago, an Active one started weeks ago and runs for weeks
+// more, and a Scheduled one starts two weeks or more from now.
+func cohortDates(status models.ClassStatus, c int, now time.Time) (time.Time, time.Time) {
+	switch status {
+	case models.Completed:
+		start := now.AddDate(0, 0, -7*(10+rand.Intn(3)))
+		return start, start.AddDate(0, 0, 20+5*rand.Intn(4))
+	case models.Active:
+		return now.AddDate(0, 0, -7*(2+rand.Intn(5))), now.AddDate(0, 0, 7*(3+rand.Intn(4)))
+	default:
+		start := now.AddDate(0, 0, 14+7*c)
+		return start, start.AddDate(0, 0, 20+5*rand.Intn(4))
+	}
 }
 
 // seedSessions adds a cohort's weekly sessions, on 1 to 3 different weekdays
@@ -271,10 +317,11 @@ func seedSessions(tx *gorm.DB, cohort models.ProgramClassCohort, rooms []models.
 	return nil
 }
 
-// seedEnrollments enrolls a resident in 1 to 3 cohorts of different classes
-// at their facility. About half the enrollments have ended, and a completed
-// one gets its completion record.
-func seedEnrollments(tx *gorm.DB, user devUser, cohorts []models.ProgramClassCohort, facilityName, adminEmail string) error {
+// seedEnrollments enrolls a resident in 2 to 4 cohorts of different classes
+// at their facility, with a status that fits the cohort's: Enrolled in a
+// Scheduled one, mostly Enrolled in an Active one, and mostly Completed in a
+// Completed one. A completed enrollment gets its completion record.
+func seedEnrollments(tx *gorm.DB, user devUser, cohorts []models.ProgramClassCohort, facilityName, adminEmail string, now time.Time) ([]models.ProgramClassEnrollment, error) {
 	var available []models.ProgramClassCohort
 	for _, c := range cohorts {
 		if c.FacilityID == user.FacilityID {
@@ -282,8 +329,9 @@ func seedEnrollments(tx *gorm.DB, user devUser, cohorts []models.ProgramClassCoh
 		}
 	}
 	rand.Shuffle(len(available), func(i, j int) { available[i], available[j] = available[j], available[i] })
-	want := rand.Intn(3) + 1
+	want := rand.Intn(3) + 2
 	seenClasses := make(map[uint]bool)
+	var enrollments []models.ProgramClassEnrollment
 	for _, cohort := range available {
 		if len(seenClasses) == want {
 			break
@@ -293,27 +341,35 @@ func seedEnrollments(tx *gorm.DB, user devUser, cohorts []models.ProgramClassCoh
 		}
 		seenClasses[cohort.ClassID] = true
 
-		status := models.Enrolled
-		if rand.Intn(2) == 0 {
-			status = sampleEndedStatuses[rand.Intn(len(sampleEndedStatuses))]
-		}
 		// The enrollment's create hook sets its class from the cohort.
-		enrollment := models.ProgramClassEnrollment{UserID: user.ID, CohortID: cohort.ID, EnrollmentStatus: status}
-		if err := tx.Create(&enrollment).Error; err != nil {
-			return fmt.Errorf("enroll user %d in cohort %d: %w", user.ID, cohort.ID, err)
+		enrollment := models.ProgramClassEnrollment{UserID: user.ID, CohortID: cohort.ID, EnrollmentStatus: models.Enrolled}
+		switch cohort.Status {
+		case models.Active:
+			enrollment.EnrolledAt = &cohort.StartDt
+			if rand.Intn(5) == 0 {
+				ended := cohort.StartDt.Add(now.Sub(cohort.StartDt) / 2)
+				enrollment.EnrollmentStatus = sampleDroppedStatuses[rand.Intn(len(sampleDroppedStatuses))]
+				enrollment.EnrollmentEndedAt = &ended
+			}
+		case models.Completed:
+			enrollment.EnrolledAt = &cohort.StartDt
+			enrollment.EnrollmentStatus = sampleFinishedStatuses[rand.Intn(len(sampleFinishedStatuses))]
+			ended := *cohort.EndDt
+			if enrollment.EnrollmentStatus != models.EnrollmentCompleted {
+				ended = cohort.StartDt.Add(cohort.EndDt.Sub(cohort.StartDt) / 2)
+			}
+			enrollment.EnrollmentEndedAt = &ended
 		}
-		if status != models.EnrollmentCompleted {
+		if err := tx.Create(&enrollment).Error; err != nil {
+			return nil, fmt.Errorf("enroll user %d in cohort %d: %w", user.ID, cohort.ID, err)
+		}
+		enrollments = append(enrollments, enrollment)
+		if enrollment.EnrollmentStatus != models.EnrollmentCompleted {
 			continue
 		}
 		creditType, err := classCreditType(tx, cohort.ClassID, cohort.ProgramID)
 		if err != nil {
-			return err
-		}
-		// The create hook dates only an Active cohort's enrollments, and these
-		// are Scheduled, so the completion uses the cohort's start.
-		enrolledOn := cohort.StartDt
-		if enrollment.EnrolledAt != nil {
-			enrolledOn = *enrollment.EnrolledAt
+			return nil, err
 		}
 		completion := models.ClassCompletion{
 			UserID:        user.ID,
@@ -327,13 +383,13 @@ func seedEnrollments(tx *gorm.DB, user devUser, cohorts []models.ProgramClassCoh
 			CreditType:    string(creditType),
 			AdminEmail:    adminEmail,
 			CohortStartDt: cohort.StartDt,
-			EnrolledOnDt:  enrolledOn,
+			EnrolledOnDt:  *enrollment.EnrolledAt,
 		}
 		if err := tx.Create(&completion).Error; err != nil {
-			return fmt.Errorf("create completion for user %d in cohort %d: %w", user.ID, cohort.ID, err)
+			return nil, fmt.Errorf("create completion for user %d in cohort %d: %w", user.ID, cohort.ID, err)
 		}
 	}
-	return nil
+	return enrollments, nil
 }
 
 // classCreditType is the class's own credit type, else its program's, else
@@ -356,24 +412,50 @@ func classCreditType(tx *gorm.DB, classID, programID uint) (models.CreditType, e
 	return models.Completion, nil
 }
 
-// seedAttendance records a resident at about half the sessions of every
-// event, from 90 days ago to 6 months from now, as core's seeder did.
-func seedAttendance(tx *gorm.DB, user devUser, events []models.ProgramClassEvent, now time.Time) error {
+// latestSession is when the last of these events' sessions before now was.
+func latestSession(events []models.ProgramClassEvent, now time.Time) time.Time {
+	var latest time.Time
+	for _, event := range events {
+		rule, err := rrule.StrToRRule(event.RecurrenceRule)
+		if err != nil {
+			continue
+		}
+		if last := rule.Before(now, false); last.After(latest) {
+			latest = last
+		}
+	}
+	return latest
+}
+
+// seedAttendance records a resident at every session of their cohort held
+// while they were enrolled, before until. One enrollment in four is a
+// struggling resident's, mostly absent without excuse.
+func seedAttendance(tx *gorm.DB, enrollment models.ProgramClassEnrollment, events []models.ProgramClassEvent, until time.Time) error {
+	if enrollment.EnrolledAt == nil {
+		return nil
+	}
+	if enrollment.EnrollmentEndedAt != nil && enrollment.EnrollmentEndedAt.Before(until) {
+		until = *enrollment.EnrollmentEndedAt
+	}
+	statuses := sampleAttendance
+	if rand.Intn(4) == 0 {
+		statuses = sampleStrugglingAttendance
+	}
 	var attendance []models.ProgramClassEventAttendance
 	for _, event := range events {
 		rule, err := rrule.StrToRRule(event.RecurrenceRule)
 		if err != nil {
 			return fmt.Errorf("read the schedule of event %d: %w", event.ID, err)
 		}
-		for _, session := range rule.Between(now.AddDate(0, 0, -90), now.AddDate(0, 6, 0), true) {
-			if rand.Intn(2) == 0 {
+		for _, session := range rule.Between(*enrollment.EnrolledAt, until, true) {
+			if !session.Before(until) {
 				continue
 			}
 			attendance = append(attendance, models.ProgramClassEventAttendance{
 				EventID:          event.ID,
-				UserID:           user.ID,
+				UserID:           enrollment.UserID,
 				Date:             session.Format("2006-01-02"),
-				AttendanceStatus: sampleAttendance[rand.Intn(len(sampleAttendance))],
+				AttendanceStatus: statuses[rand.Intn(len(statuses))],
 			})
 		}
 	}
@@ -381,7 +463,7 @@ func seedAttendance(tx *gorm.DB, user devUser, events []models.ProgramClassEvent
 		return nil
 	}
 	if err := tx.CreateInBatches(attendance, 500).Error; err != nil {
-		return fmt.Errorf("record attendance for user %d: %w", user.ID, err)
+		return fmt.Errorf("record attendance for user %d: %w", enrollment.UserID, err)
 	}
 	return nil
 }
