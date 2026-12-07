@@ -14,10 +14,10 @@ import (
 )
 
 // The cost routes: what a facility, or the whole state, pays for a program.
-// costAdmin limits them to department and system admins, and until a cost
-// screen exists they check the Programs screen like the other program routes.
+// They check the Program Costs screen, and costAdmin limits them to Admin
+// location and system admins.
 
-// costAdmin passes department and system admins.
+// costAdmin passes Admin location and system admins.
 func costAdmin(_ *http.Request, c *identity.Claims) bool {
 	return c.CanSwitchFacility()
 }

@@ -37,11 +37,11 @@ func (srv *server) routes() []route {
 		{Pattern: "PATCH /api/programs/{id}", Handler: handle(srv.handleUpdateProgram), Access: admin, Allow: srv.programOnlyAtOwnFacility, Features: prog, Screen: permissions.Programs, Action: permissions.Edit},
 		{Pattern: "GET /api/programs/csv", Handler: handle(srv.handleExportProgramCSV), Access: admin, Allow: deptAdminForAll, Features: prog, Screen: permissions.Programs, Action: permissions.View},
 
-		// Costs, for department and system admins only (EN-342)
-		{Pattern: "GET /api/programs/{program_id}/costs", Handler: handle(srv.handleIndexProgramCosts), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.View},
-		{Pattern: "GET /api/programs/{program_id}/costs/{cost_id}", Handler: handle(srv.handleShowProgramCost), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.View},
-		{Pattern: "POST /api/programs/{program_id}/costs", Handler: handle(srv.handleCreateProgramCost), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.Add},
-		{Pattern: "PATCH /api/programs/{program_id}/costs/{cost_id}", Handler: handle(srv.handleUpdateProgramCost), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.Edit},
+		// Costs, for Admin location and system admins only
+		{Pattern: "GET /api/programs/{program_id}/costs", Handler: handle(srv.handleIndexProgramCosts), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Costs, Action: permissions.View},
+		{Pattern: "GET /api/programs/{program_id}/costs/{cost_id}", Handler: handle(srv.handleShowProgramCost), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Costs, Action: permissions.View},
+		{Pattern: "POST /api/programs/{program_id}/costs", Handler: handle(srv.handleCreateProgramCost), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Costs, Action: permissions.Add},
+		{Pattern: "PATCH /api/programs/{program_id}/costs/{cost_id}", Handler: handle(srv.handleUpdateProgramCost), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Costs, Action: permissions.Edit},
 
 		// Classes
 		{Pattern: "GET /api/programs/{id}/classes", Handler: handle(srv.handleGetClassesForProgram), Features: prog, Screen: permissions.Classes, Action: permissions.View},
