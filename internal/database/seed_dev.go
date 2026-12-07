@@ -16,9 +16,10 @@ import (
 )
 
 // SeedDev fills a local database with sample Programs data for core's
-// institutions and residents: rooms, 7 programs offered at every institution,
-// their classes and weekly sessions, and each resident's enrollments,
-// completions and attendance. It moved from core's dev seeder (`make seed`), which runs it
+// institutions, admins and residents: rooms, 7 programs offered at every
+// institution, their classes and weekly sessions, each cohort taught by one of
+// the institution's admins, and each resident's enrollments, completions and
+// attendance. It moved from core's dev seeder (`make seed`), which runs it
 // after adding core's facilities and users. A failed run adds nothing.
 func (db *DB) SeedDev(ctx context.Context) error {
 	if err := seedDev(ctx, db.DB, time.Now()); err != nil {
@@ -106,6 +107,23 @@ func seedDev(ctx context.Context, db *gorm.DB, now time.Time) error {
 		if len(facilities) == 0 || len(residents) == 0 {
 			return errors.New("no institutions or residents: run core's seeder first")
 		}
+		// An instructor is an active admin at the class's facility, the same
+		// people the class form offers.
+		var admins []devUser
+		if err := tx.Table("users").Select("id, facility_id").
+			Where("role IN ? AND deleted_at IS NULL AND deactivated_at IS NULL", []users.Role{users.FacilityAdmin, users.DepartmentAdmin}).
+			Order("id").Scan(&admins).Error; err != nil {
+			return fmt.Errorf("find instructors: %w", err)
+		}
+		instructors := make(map[uint][]uint, len(facilities))
+		for _, a := range admins {
+			instructors[a.FacilityID] = append(instructors[a.FacilityID], a.ID)
+		}
+		for _, f := range facilities {
+			if len(instructors[f.ID]) == 0 {
+				return fmt.Errorf("no admin at %s to teach its classes: run core's seeder first", f.Name)
+			}
+		}
 		var batchUserID uint
 		if err := tx.Table("users").Select("id").Where("username = ?", "system_batch").Limit(1).Scan(&batchUserID).Error; err != nil {
 			return fmt.Errorf("find the system_batch user: %w", err)
@@ -124,7 +142,7 @@ func seedDev(ctx context.Context, db *gorm.DB, now time.Time) error {
 			adminEmail = firstAdminEmail
 		}
 
-		cohorts, err := seedClasses(tx, facilities, now)
+		cohorts, err := seedClasses(tx, facilities, instructors, now)
 		if err != nil {
 			return err
 		}
@@ -171,8 +189,9 @@ func seedDev(ctx context.Context, db *gorm.DB, now time.Time) error {
 // seedClasses adds the rooms, then 7 different programs offered at every
 // institution, each with a program type, a credit type and up to 3 classes per
 // institution, 1 to 3 cohorts per class, and the cohorts' weekly sessions. The
-// cohorts are Completed, Active and Scheduled in turn.
-func seedClasses(tx *gorm.DB, facilities []models.Facility, now time.Time) ([]models.ProgramClassCohort, error) {
+// cohorts are Completed, Active and Scheduled in turn. instructors is each
+// institution's admins.
+func seedClasses(tx *gorm.DB, facilities []models.Facility, instructors map[uint][]uint, now time.Time) ([]models.ProgramClassCohort, error) {
 	rooms := make(map[uint][]models.Room, len(facilities))
 	for _, f := range facilities {
 		for _, name := range sampleRoomNames {
@@ -182,6 +201,7 @@ func seedClasses(tx *gorm.DB, facilities []models.Facility, now time.Time) ([]mo
 			return nil, fmt.Errorf("create rooms for facility %d: %w", f.ID, err)
 		}
 	}
+	week := newSampleWeek()
 	var cohorts []models.ProgramClassCohort
 	for _, i := range rand.Perm(len(samplePrograms))[:7] {
 		sample := samplePrograms[i]
@@ -212,7 +232,7 @@ func seedClasses(tx *gorm.DB, facilities []models.Facility, now time.Time) ([]mo
 				return nil, fmt.Errorf("offer program %d at facility %d: %w", program.ID, f.ID, err)
 			}
 			for range rand.Intn(4) {
-				classCohorts, err := seedClass(tx, program, sample, f.ID, rooms[f.ID], len(cohorts), now)
+				classCohorts, err := seedClass(tx, program, sample, f, rooms[f.ID], instructors[f.ID], week, len(cohorts), now)
 				if err != nil {
 					return nil, err
 				}
@@ -224,10 +244,16 @@ func seedClasses(tx *gorm.DB, facilities []models.Facility, now time.Time) ([]mo
 }
 
 // seedClass adds one class of program at a facility, with 1 to 3 cohorts and
-// their sessions. The first cohort takes the status after the one the
-// cohortsSoFar-th cohort took. A third of the classes get their own credit
-// type, so both the inherited and the overriding credit type show up.
-func seedClass(tx *gorm.DB, program models.Program, sample sampleProgram, facilityID uint, rooms []models.Room, cohortsSoFar int, now time.Time) ([]models.ProgramClassCohort, error) {
+// their sessions, each taught by one of instructors. The first cohort takes the status
+// after the one the cohortsSoFar-th cohort took. A third of the classes get
+// their own credit type, so both the inherited and the overriding credit type
+// show up.
+func seedClass(tx *gorm.DB, program models.Program, sample sampleProgram, facility models.Facility, rooms []models.Room, instructors []uint, week *sampleWeek, cohortsSoFar int, now time.Time) ([]models.ProgramClassCohort, error) {
+	facilityID := facility.ID
+	loc, err := time.LoadLocation(facility.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("read the time zone of facility %d: %w", facilityID, err)
+	}
 	class := models.ProgramClass{
 		Name:        program.Name,
 		Description: models.NilIfBlank(sample.description),
@@ -247,7 +273,12 @@ func seedClass(tx *gorm.DB, program models.Program, sample sampleProgram, facili
 	var cohorts []models.ProgramClassCohort
 	for c := range rand.Intn(3) + 1 {
 		status := sampleCohortStatuses[(cohortsSoFar+c)%len(sampleCohortStatuses)]
-		startDt, endDt := cohortDates(status, c, now)
+		slot, err := week.book(rooms, instructors)
+		if err != nil {
+			return nil, fmt.Errorf("schedule a cohort of class %d: %w", class.ID, err)
+		}
+		startDay, endDay := cohortDates(status, c, now)
+		startDt, endDt := slot.at(startDay, loc), slot.at(endDay, loc)
 		cohort := models.ProgramClassCohort{
 			ClassID:     class.ID,
 			Capacity:    sampleCapacities[rand.Intn(len(sampleCapacities))],
@@ -255,6 +286,7 @@ func seedClass(tx *gorm.DB, program models.Program, sample sampleProgram, facili
 			Status:      status,
 			StartDt:     startDt,
 			EndDt:       &endDt,
+			CreditHours: class.CreditHours,
 			FacilityID:  facilityID,
 			ProgramID:   program.ID,
 		}
@@ -264,7 +296,7 @@ func seedClass(tx *gorm.DB, program models.Program, sample sampleProgram, facili
 		// ClassName is read-only in the table; it carries the name to the
 		// completions.
 		cohort.ClassName = class.Name
-		if err := seedSessions(tx, cohort, rooms); err != nil {
+		if err := seedSessions(tx, cohort, slot); err != nil {
 			return nil, err
 		}
 		cohorts = append(cohorts, cohort)
@@ -288,27 +320,91 @@ func cohortDates(status models.ClassStatus, c int, now time.Time) (time.Time, ti
 	}
 }
 
-// seedSessions adds a cohort's weekly sessions, on 1 to 3 different weekdays
-// in one of the facility's rooms.
-func seedSessions(tx *gorm.DB, cohort models.ProgramClassCohort, rooms []models.Room) error {
-	days := []rrule.Weekday{rrule.MO, rrule.TU, rrule.WE, rrule.TH, rrule.FR, rrule.SA, rrule.SU}
-	// Different weekdays: the same one twice would make the rule repeat each
-	// session, and the attendance with it.
-	rand.Shuffle(len(days), func(i, j int) { days[i], days[j] = days[j], days[i] })
+// sampleSlot is when and where a cohort meets each week, and who teaches it.
+type sampleSlot struct {
+	days         []rrule.Weekday
+	hour         int
+	roomID       uint
+	instructorID uint
+}
+
+// at is day's date at the slot's hour in loc.
+func (s sampleSlot) at(day time.Time, loc *time.Location) time.Time {
+	d := day.In(loc)
+	return time.Date(d.Year(), d.Month(), d.Day(), s.hour, 0, 0, 0, loc)
+}
+
+// sampleWeek books weekly slots so that no room and no instructor has two
+// cohorts at the same hour on the same weekday, whatever their dates.
+type sampleWeek struct {
+	rooms       map[sampleBooking]bool
+	instructors map[sampleBooking]bool
+}
+
+// sampleBooking is a room or an instructor at an hour on a weekday.
+type sampleBooking struct {
+	id   uint
+	day  rrule.Weekday
+	hour int
+}
+
+func newSampleWeek() *sampleWeek {
+	return &sampleWeek{rooms: map[sampleBooking]bool{}, instructors: map[sampleBooking]bool{}}
+}
+
+// Classes meet for an hour, starting between 8am and 3pm.
+var sampleHours = []int{8, 9, 10, 11, 12, 13, 14, 15}
+
+// book finds a slot on 1 to 3 different weekdays, at one hour, in one of rooms
+// with one of instructors, where neither the room nor the instructor is
+// booked, and books it.
+func (w *sampleWeek) book(rooms []models.Room, instructors []uint) (sampleSlot, error) {
+	for range 200 {
+		days := []rrule.Weekday{rrule.MO, rrule.TU, rrule.WE, rrule.TH, rrule.FR, rrule.SA, rrule.SU}
+		// Different weekdays: the same one twice would make the rule repeat
+		// each session, and the attendance with it.
+		rand.Shuffle(len(days), func(i, j int) { days[i], days[j] = days[j], days[i] })
+		slot := sampleSlot{
+			days:         days[:rand.Intn(3)+1],
+			hour:         sampleHours[rand.Intn(len(sampleHours))],
+			roomID:       rooms[rand.Intn(len(rooms))].ID,
+			instructorID: instructors[rand.Intn(len(instructors))],
+		}
+		free := true
+		for _, d := range slot.days {
+			if w.rooms[sampleBooking{slot.roomID, d, slot.hour}] || w.instructors[sampleBooking{slot.instructorID, d, slot.hour}] {
+				free = false
+				break
+			}
+		}
+		if !free {
+			continue
+		}
+		for _, d := range slot.days {
+			w.rooms[sampleBooking{slot.roomID, d, slot.hour}] = true
+			w.instructors[sampleBooking{slot.instructorID, d, slot.hour}] = true
+		}
+		return slot, nil
+	}
+	return sampleSlot{}, errors.New("no free hour for a room and an instructor")
+}
+
+// seedSessions adds a cohort's weekly sessions in its slot.
+func seedSessions(tx *gorm.DB, cohort models.ProgramClassCohort, slot sampleSlot) error {
 	rule, err := rrule.NewRRule(rrule.ROption{
 		Freq:      rrule.WEEKLY,
 		Dtstart:   cohort.StartDt,
 		Until:     *cohort.EndDt,
-		Byweekday: days[:rand.Intn(3)+1],
+		Byweekday: slot.days,
 	})
 	if err != nil {
 		return fmt.Errorf("make the schedule for cohort %d: %w", cohort.ID, err)
 	}
-	roomID := rooms[rand.Intn(len(rooms))].ID
 	event := models.ProgramClassEvent{
 		CohortID:       cohort.ID,
 		RecurrenceRule: rule.String(),
-		RoomID:         &roomID,
+		RoomID:         &slot.roomID,
+		InstructorID:   &slot.instructorID,
 		Duration:       "1h0m0s",
 	}
 	if err := tx.Create(&event).Error; err != nil {
