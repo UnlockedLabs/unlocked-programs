@@ -13,10 +13,9 @@ import (
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 )
 
-// The cost routes: what a facility, or the whole state, pays for a program
-// (EN-342). They answer only department and system admins for now. When the
-// cost screen can be granted to an admin group (EN-224), the routes take its
-// permission instead.
+// The cost routes: what a facility, or the whole state, pays for a program.
+// costAdmin limits them to department and system admins, and until a cost
+// screen exists they check the Programs screen like the other program routes.
 
 // costAdmin passes department and system admins.
 func costAdmin(_ *http.Request, c *identity.Claims) bool {
