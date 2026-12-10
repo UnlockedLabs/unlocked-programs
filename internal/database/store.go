@@ -58,6 +58,9 @@ func (db *DB) GetFacilityByID(id int) (*models.Facility, error) {
 
 func (db *DB) GetFacilitiesByIDs(ids []uint) ([]models.Facility, error) {
 	var facilities []models.Facility
+	if len(ids) == 0 {
+		return facilities, nil
+	}
 	if err := db.Where("id IN ?", ids).Find(&facilities).Error; err != nil {
 		return nil, newGetRecordsDBError(err, "facilities")
 	}
