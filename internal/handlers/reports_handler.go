@@ -46,7 +46,7 @@ func (srv *server) handleGenerateReport(w http.ResponseWriter, r *http.Request, 
 	if !claims.CanSwitchFacility() {
 		facilityID := claims.FacilityID
 		req.FacilityID = &facilityID
-		// Facility admins are scoped to their own facility; ignore any
+		// Institution admins are scoped to their own facility; ignore any
 		// client-supplied multi-facility list so it can't widen scope.
 		req.FacilityIDs = nil
 	}

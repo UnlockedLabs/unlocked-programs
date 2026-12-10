@@ -244,10 +244,10 @@ func seedClasses(tx *gorm.DB, facilities []models.Facility, instructors map[uint
 }
 
 // seedClass adds one class of program at a facility, with 1 to 3 cohorts and
-// their sessions, each taught by one of instructors. The first cohort takes the status
-// after the one the cohortsSoFar-th cohort took. A third of the classes get
-// their own credit type, so both the inherited and the overriding credit type
-// show up.
+// their sessions, each taught by one of the instructors. The first cohort
+// takes the status after the one the cohortsSoFar-th cohort took. A third of
+// the classes get their own credit type, so both the inherited and the
+// overriding credit type show up.
 func seedClass(tx *gorm.DB, program models.Program, sample sampleProgram, facility models.Facility, rooms []models.Room, instructors []uint, week *sampleWeek, cohortsSoFar int, now time.Time) ([]models.ProgramClassCohort, error) {
 	facilityID := facility.ID
 	loc, err := time.LoadLocation(facility.Timezone)
