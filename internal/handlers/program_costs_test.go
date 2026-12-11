@@ -288,6 +288,89 @@ func TestProgramCostValidation(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, resp.status, resp.body)
 }
 
+// A cost record's metrics are measured from its program's classes and their
+// enrollments, read as dates in the facility's time zone. Every period here
+// has ended, so the numbers don't depend on today.
+//
+// Program 1's North class runs from 2026-01-05 with 10 seats; jdoe, leaver
+// and bulkleaver are enrolled from then, and mmajor until a completion at
+// 2026-03-01 00:00 UTC, which is 2026-02-28 in Chicago. Its South class runs
+// from 2026-01-06 with 8 seats, with southres enrolled.
+func TestProgramCostMetrics(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	dept := w.claims(w.deptAdmin)
+
+	// Neither a cancelled class nor a deleted enrollment counts.
+	day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, srv.store.Exec(`INSERT INTO program_class_cohorts (id, class_id, program_id, facility_id, capacity, description, start_dt, status, created_at, updated_at)
+		VALUES (4, 1, 1, ?, 50, 'Cancelled cohort', ?, 'Cancelled', ?, ?)`, w.north.ID, costDate(t, "2026-01-01"), day, day).Error)
+	require.NoError(t, srv.store.Exec(`INSERT INTO program_class_enrollments (cohort_id, class_id, user_id, enrollment_status, enrolled_at, created_at, updated_at, deleted_at)
+		VALUES (4, 1, ?, 'Enrolled', ?, ?, ?, NULL), (1, 1, ?, 'Enrolled', ?, ?, ?, ?)`,
+		w.newbie.ID, day, day, day, w.newbie.ID, day, day, day, day).Error)
+
+	create := func(body map[string]any) uint {
+		t.Helper()
+		resp := call(t, ts, client, dept, http.MethodPost, "/api/programs/1/costs", body)
+		require.Equal(t, http.StatusCreated, resp.status, resp.body)
+		return costView(t, resp).ID
+	}
+	metrics := func(id uint) models.ProgramCostMetrics {
+		t.Helper()
+		resp := call(t, ts, client, dept, http.MethodGet, fmt.Sprintf("/api/programs/1/costs/%d/metrics", id), nil)
+		require.Equal(t, http.StatusOK, resp.status, resp.body)
+		var body resource[models.ProgramCostMetrics]
+		require.NoError(t, json.Unmarshal([]byte(resp.body), &body), resp.body)
+		return body.Data
+	}
+	ptr := func(n int64) *int64 { return &n }
+
+	// January at North: 4 residents from the 5th through the 31st.
+	jan := metrics(create(map[string]any{"facility_id": w.north.ID, "pricing_method": "per_seat",
+		"start_date": "2026-01-01", "end_date": "2026-01-31", "seats_purchased": 10, "price_per_seat_cents": 1000}))
+	require.Equal(t, 31, jan.DaysInPeriod)
+	require.Equal(t, 31, jan.DaysMeasured)
+	require.Equal(t, costDate(t, "2026-01-31"), *jan.MeasuredThrough)
+	require.Equal(t, int64(4*27), jan.SeatDaysUsed)
+	require.Equal(t, int64(10*31), jan.SeatDaysAvailable)
+	require.InDelta(t, 108.0/310*100, *jan.AverageUtilization, 1e-9)
+	require.Equal(t, int64(10000), jan.CostToDateCents)
+	require.Equal(t, ptr(6516), jan.UnusedSpendCents) // 10000 x 202/310
+	require.Equal(t, 4, jan.Participants)
+	require.Equal(t, ptr(2500), jan.CostPerParticipantCents)
+	require.Zero(t, jan.Completions)
+	require.Nil(t, jan.CostPerCompletionCents)
+	require.Nil(t, jan.FacilityShares)
+
+	// February and March at North: mmajor completes on Chicago's 28 February.
+	febMar := metrics(create(map[string]any{"facility_id": w.north.ID, "pricing_method": "per_seat",
+		"start_date": "2026-02-01", "end_date": "2026-03-31", "seats_purchased": 10, "price_per_seat_cents": 1000}))
+	require.Equal(t, int64(3*59+28), febMar.SeatDaysUsed)
+	require.Equal(t, int64(10*59), febMar.SeatDaysAvailable)
+	require.Equal(t, 1, febMar.Completions)
+	require.Equal(t, ptr(10000), febMar.CostPerCompletionCents)
+
+	// Statewide in April: North uses 30 seat-days and South 10.
+	april := metrics(create(map[string]any{"pricing_method": "bulk",
+		"start_date": "2026-04-01", "end_date": "2026-04-10", "total_amount_cents": 1000}))
+	require.Equal(t, int64(40), april.SeatDaysUsed)
+	require.Equal(t, int64(10*10+8*10), april.SeatDaysAvailable)
+	require.Equal(t, 4, april.Participants)
+	require.Equal(t, []models.CostFacilityShare{
+		{FacilityID: w.north.ID, FacilityName: "North", SeatDaysUsed: 30, ShareCents: ptr(750)},
+		{FacilityID: w.south.ID, FacilityName: "South", SeatDaysUsed: 10, ShareCents: ptr(250)},
+	}, april.FacilityShares)
+
+	// Another program's record isn't found under this one.
+	resp := call(t, ts, client, dept, http.MethodPost, "/api/programs/2/costs", map[string]any{
+		"pricing_method": "bulk", "start_date": "2026-01-01", "total_amount_cents": 1})
+	require.Equal(t, http.StatusCreated, resp.status, resp.body)
+	resp = call(t, ts, client, dept, http.MethodGet, fmt.Sprintf("/api/programs/1/costs/%d/metrics", costView(t, resp).ID), nil)
+	require.Equal(t, http.StatusNotFound, resp.status, resp.body)
+	resp = call(t, ts, client, dept, http.MethodGet, "/api/programs/1/costs/999/metrics", nil)
+	require.Equal(t, http.StatusNotFound, resp.status, resp.body)
+}
+
 // Only department and system admins may use the cost routes. Instructors are
 // facility admins assigned to classes, so they and every other facility admin
 // are refused, as are residents.
@@ -305,6 +388,7 @@ func TestProgramCostAccess(t *testing.T) {
 	routes := []struct{ method, path string }{
 		{http.MethodGet, "/api/programs/1/costs"},
 		{http.MethodGet, cost},
+		{http.MethodGet, cost + "/metrics"},
 		{http.MethodPost, "/api/programs/1/costs"},
 		{http.MethodPatch, cost},
 	}
