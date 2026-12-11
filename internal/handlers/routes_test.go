@@ -364,7 +364,7 @@ func TestRoutes(t *testing.T) {
 			}, http.StatusConflict, false},
 		{"cohort_update", facAdmin, http.MethodPatch, "/api/programs/2/classes/4", map[string]any{"description": "Weekend cohort, small", "capacity": 3}, http.StatusOK, false},
 		{"cohort_update_terminal", facAdmin, http.MethodPatch, "/api/programs/1/classes/1", map[string]any{"capacity": 1}, http.StatusBadRequest, false},
-		{"cohorts_update", facAdmin, http.MethodPatch, fmt.Sprintf("/api/program-classes?id=%d", 4), map[string]any{"capacity": 6}, http.StatusOK, false},
+		{"cohorts_update", facAdmin, http.MethodPatch, fmt.Sprintf("/api/program-classes?id=%d", 4), map[string]any{"status": "Scheduled"}, http.StatusOK, false},
 		{"cohort_history", facAdmin, http.MethodGet, "/api/program-classes/4/history", nil, http.StatusOK, false},
 		{"cohort_history_schedule", facAdmin, http.MethodGet, "/api/program-classes/1/history?categories=schedule", nil, http.StatusOK, false},
 		{"cohort_attendance_flags", facAdmin, http.MethodGet, "/api/program-classes/1/attendance-flags", nil, http.StatusOK, false},
@@ -742,37 +742,129 @@ func TestUpdateClassesFacility(t *testing.T) {
 	w := seedPrograms(t, srv.store, lms)
 	facAdmin, deptAdmin := w.claims(w.facAdmin), w.claims(w.deptAdmin)
 
-	// The cases share one database. Each sets its own capacity, so a class
-	// has that capacity only if the case changed it.
+	// The cases share one database. Each starts with every class Active and
+	// pauses the listed ones, so a class is Paused only if the case changed it.
 	tests := []struct {
-		name     string
-		claims   *identity.Claims
-		query    string
-		capacity int
-		status   int
-		changed  []uint
+		name    string
+		claims  *identity.Claims
+		query   string
+		status  int
+		changed []uint
 	}{
-		{"own_classes", facAdmin, "id=1&id=2", 11, http.StatusOK, []uint{1, 2}},
-		{"own_class_twice", facAdmin, "id=1&id=1", 12, http.StatusOK, []uint{1}},
-		{"other_facility_class", facAdmin, "id=1&id=3", 13, http.StatusUnauthorized, nil},
-		{"missing_class", facAdmin, "id=1&id=999", 14, http.StatusUnauthorized, nil},
-		{"non_numeric_id", facAdmin, "id=1&id=abc", 15, http.StatusUnauthorized, nil},
-		{"no_ids", facAdmin, "", 16, http.StatusUnauthorized, nil},
-		{"statewide_admin_other_facility", deptAdmin, "id=3", 17, http.StatusOK, []uint{3}},
-		{"statewide_admin_non_numeric_id", deptAdmin, "id=3&id=abc", 18, http.StatusUnauthorized, nil},
-		{"statewide_admin_out_of_range_id", deptAdmin, "id=3&id=18446744073709551615", 19, http.StatusUnauthorized, nil},
-		{"statewide_admin_zero_id", deptAdmin, "id=3&id=0", 20, http.StatusUnauthorized, nil},
+		{"own_classes", facAdmin, "id=1&id=2", http.StatusOK, []uint{1, 2}},
+		{"own_class_twice", facAdmin, "id=1&id=1", http.StatusOK, []uint{1}},
+		{"other_facility_class", facAdmin, "id=1&id=3", http.StatusUnauthorized, nil},
+		{"missing_class", facAdmin, "id=1&id=999", http.StatusUnauthorized, nil},
+		{"non_numeric_id", facAdmin, "id=1&id=abc", http.StatusUnauthorized, nil},
+		{"no_ids", facAdmin, "", http.StatusUnauthorized, nil},
+		{"statewide_admin_other_facility", deptAdmin, "id=3", http.StatusOK, []uint{3}},
+		{"statewide_admin_non_numeric_id", deptAdmin, "id=3&id=abc", http.StatusUnauthorized, nil},
+		{"statewide_admin_out_of_range_id", deptAdmin, "id=3&id=18446744073709551615", http.StatusUnauthorized, nil},
+		{"statewide_admin_zero_id", deptAdmin, "id=3&id=0", http.StatusUnauthorized, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, srv.store.Exec("UPDATE program_class_cohorts SET status = 'Active' WHERE id IN (1, 2, 3)").Error)
 			resp := call(t, ts, client, tt.claims, http.MethodPatch, "/api/program-classes?"+tt.query,
-				map[string]any{"capacity": tt.capacity})
+				map[string]any{"status": "Paused"})
 			require.Equal(t, tt.status, resp.status, resp.body)
 			for _, id := range []uint{1, 2, 3} {
-				var capacity int
-				require.NoError(t, srv.store.Table("program_class_cohorts").Select("capacity").Where("id = ?", id).Scan(&capacity).Error)
-				require.Equal(t, slices.Contains(tt.changed, id), capacity == tt.capacity, "class %d capacity %d", id, capacity)
+				var status string
+				require.NoError(t, srv.store.Table("program_class_cohorts").Select("status").Where("id = ?", id).Scan(&status).Error)
+				require.Equal(t, slices.Contains(tt.changed, id), status == string(models.Paused), "class %d status %s", id, status)
 			}
+		})
+	}
+}
+
+// TestUpdateClassesBody checks that the bulk class update saves the status
+// only, and refuses a class that is completed, cancelled, archived or missing.
+func TestUpdateClassesBody(t *testing.T) {
+	// The fields the bulk update must not change, plus status.
+	type classFields struct {
+		Status                         models.ClassStatus
+		FacilityID, ProgramID, ClassID uint
+		Capacity                       int64
+		Description                    string
+		Archived, Deleted              bool
+	}
+	read := func(t *testing.T, srv *server) map[uint]classFields {
+		var cohorts []models.ProgramClassCohort
+		require.NoError(t, srv.store.Unscoped().Where("id IN ?", []uint{1, 2, 3}).Find(&cohorts).Error)
+		fields := make(map[uint]classFields, len(cohorts))
+		for _, c := range cohorts {
+			fields[c.ID] = classFields{c.Status, c.FacilityID, c.ProgramID, c.ClassID, c.Capacity, c.Description, c.ArchivedAt != nil, c.DeletedAt.Valid}
+		}
+		return fields
+	}
+	otherFieldLogs := func(t *testing.T, srv *server) int64 {
+		var count int64
+		require.NoError(t, srv.store.Table("change_log_entries").Where("field_name <> ?", "status").Count(&count).Error)
+		return count
+	}
+	paused := map[string]any{"status": "Paused"}
+
+	tests := []struct {
+		name      string
+		setup     string
+		statewide bool
+		query     string
+		body      func(w programsWorld) map[string]any
+		status    int
+		paused    []uint
+	}{
+		{"status_saved_other_fields_ignored", "", false, "id=2", func(w programsWorld) map[string]any {
+			return map[string]any{"status": "Paused", "facility_id": w.south.ID, "program_id": 1, "class_id": 3, "capacity": 99,
+				"description": "Moved", "archived_at": "2026-01-01T00:00:00Z", "deleted_at": "2026-01-01T00:00:00Z"}
+		}, http.StatusOK, []uint{2}},
+		{"statewide_admin_status_saved_other_fields_ignored", "", true, "id=3", func(w programsWorld) map[string]any {
+			return map[string]any{"status": "Paused", "facility_id": w.north.ID}
+		}, http.StatusOK, []uint{3}},
+		{"no_status", "", false, "id=2", func(w programsWorld) map[string]any {
+			return map[string]any{"facility_id": w.south.ID}
+		}, http.StatusBadRequest, nil},
+		{"capacity_only", "", false, "id=2", func(programsWorld) map[string]any {
+			return map[string]any{"capacity": 99}
+		}, http.StatusBadRequest, nil},
+		{"unknown_status", "", false, "id=2", func(programsWorld) map[string]any {
+			return map[string]any{"status": "Archived"}
+		}, http.StatusBadRequest, nil},
+		{"cancelled_class", "UPDATE program_class_cohorts SET status = 'Cancelled' WHERE id = 1", false, "id=1",
+			func(programsWorld) map[string]any { return map[string]any{"status": "Active"} }, http.StatusBadRequest, nil},
+		{"completed_class", "UPDATE program_class_cohorts SET status = 'Completed' WHERE id = 1", false, "id=1",
+			func(programsWorld) map[string]any { return paused }, http.StatusBadRequest, nil},
+		{"archived_class", "UPDATE program_class_cohorts SET archived_at = CURRENT_TIMESTAMP WHERE id = 2", false, "id=2",
+			func(programsWorld) map[string]any { return paused }, http.StatusBadRequest, nil},
+		{"closed_class_in_list", "UPDATE program_class_cohorts SET status = 'Cancelled' WHERE id = 1", false, "id=1&id=2",
+			func(programsWorld) map[string]any { return paused }, http.StatusBadRequest, nil},
+		{"statewide_admin_missing_class", "", true, "id=3&id=999",
+			func(programsWorld) map[string]any { return paused }, http.StatusBadRequest, nil},
+		{"statewide_admin_deleted_class", "UPDATE program_class_cohorts SET deleted_at = CURRENT_TIMESTAMP WHERE id = 3", true, "id=3",
+			func(programsWorld) map[string]any { return paused }, http.StatusBadRequest, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, client, srv, lms := newRouteTest(t)
+			w := seedPrograms(t, srv.store, lms)
+			claims := w.claims(w.facAdmin)
+			if tt.statewide {
+				claims = w.claims(w.deptAdmin)
+			}
+			if tt.setup != "" {
+				require.NoError(t, srv.store.Exec(tt.setup).Error)
+			}
+			want, wantLogs := read(t, srv), otherFieldLogs(t, srv)
+
+			resp := call(t, ts, client, claims, http.MethodPatch, "/api/program-classes?"+tt.query, tt.body(w))
+			require.Equal(t, tt.status, resp.status, resp.body)
+
+			for _, id := range tt.paused {
+				f := want[id]
+				f.Status = models.Paused
+				want[id] = f
+			}
+			require.Equal(t, want, read(t, srv))
+			require.Equal(t, wantLogs, otherFieldLogs(t, srv), "the change log has new entries for fields other than status")
 		})
 	}
 }

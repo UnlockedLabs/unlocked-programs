@@ -19,6 +19,9 @@ const (
 	Paused    ClassStatus = "Paused"
 )
 
+// AllClassStatuses lists every ClassStatus, for checking one a request sends.
+var AllClassStatuses = []ClassStatus{Scheduled, Active, Cancelled, Completed, Paused}
+
 type ProgramClassCohort struct {
 	DatabaseFields
 	ClassID          uint        `json:"program_class_id" gorm:"not null"`

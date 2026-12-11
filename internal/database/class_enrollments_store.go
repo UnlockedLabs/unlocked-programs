@@ -303,10 +303,9 @@ func (db *DB) UpdateProgramClassEnrollmentDate(enrollmentId int, enrolledDate ti
 	return nil
 }
 
-// changeLogValue renders a JSON-decoded update value for the audit log. The map comes from
-// json.Decode into map[string]any, so numbers arrive as float64 and an explicit null as nil
-// -- a bare value.(string) assertion PANICS on either and aborts the whole update. nil maps
-// to a nil pointer, which the change log reads as "cleared".
+// changeLogValue renders an update value for the audit log. A bare value.(string) assertion
+// PANICS on a number or nil and aborts the whole update. nil maps to a nil pointer, which the
+// change log reads as "cleared".
 func changeLogValue(value any) *string {
 	switch v := value.(type) {
 	case nil:
@@ -422,8 +421,7 @@ func (db *DB) UpdateProgramCohorts(cohortIDs []int, cohortMap map[string]any) er
 		}
 
 	}
-	// cohortMap is decoded straight from the request JSON, so update_user_id is resolved
-	// once here rather than re-asserted inside the loop.
+	// update_user_id is resolved once here rather than re-asserted inside the loop.
 	rawLogUID, ok := cohortMap["update_user_id"]
 	if !ok {
 		return newUpdateDBError(fmt.Errorf("missing update_user_id in cohortMap"), "program classes")
