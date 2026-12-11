@@ -542,6 +542,10 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 		}
 
 		baseOccurrences := rRule.Between(startBoundary, endBoundary, true)
+		// Match cancels to sessions by date in the schedule's own zone: a
+		// cancel may be saved in UTC or local time, and an evening session's
+		// UTC date is the next day.
+		scheduleLocation := rRule.OrigOptions.Dtstart.Location()
 
 		if len(event.Overrides) > 0 {
 			hasOverrides = true
@@ -561,7 +565,7 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 
 			overrideDate := occurrences[0].In(time.UTC)
 			if override.IsCancelled {
-				cancelledDates[overrideDate.Format("2006-01-02")] = true
+				cancelledDates[occurrences[0].In(scheduleLocation).Format("2006-01-02")] = true
 				continue
 			}
 
@@ -572,7 +576,7 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 		}
 
 		for _, occurrence := range baseOccurrences {
-			if !cancelledDates[occurrence.Format("2006-01-02")] {
+			if !cancelledDates[occurrence.In(scheduleLocation).Format("2006-01-02")] {
 				allDates = append(allDates, occurrence)
 			}
 		}
