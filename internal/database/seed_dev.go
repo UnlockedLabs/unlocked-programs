@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"time"
 
 	"github.com/UnlockedLabs/unlocked-contracts/identity"
@@ -352,15 +353,18 @@ func newSampleWeek() *sampleWeek {
 	return &sampleWeek{rooms: map[sampleBooking]bool{}, instructors: map[sampleBooking]bool{}}
 }
 
-// Classes meet for an hour, starting between 8am and 3pm.
-var sampleHours = []int{8, 9, 10, 11, 12, 13, 14, 15}
+// Classes meet for an hour, starting between 8am and 3pm, on any weekday.
+var (
+	sampleHours    = []int{8, 9, 10, 11, 12, 13, 14, 15}
+	sampleWeekdays = []rrule.Weekday{rrule.MO, rrule.TU, rrule.WE, rrule.TH, rrule.FR, rrule.SA, rrule.SU}
+)
 
 // book finds a slot on 1 to 3 different weekdays, at one hour, in one of rooms
 // with one of instructors, where neither the room nor the instructor is
 // booked, and books it.
 func (w *sampleWeek) book(rooms []models.Room, instructors []uint) (sampleSlot, error) {
 	for range 200 {
-		days := []rrule.Weekday{rrule.MO, rrule.TU, rrule.WE, rrule.TH, rrule.FR, rrule.SA, rrule.SU}
+		days := slices.Clone(sampleWeekdays)
 		// Different weekdays: the same one twice would make the rule repeat
 		// each session, and the attendance with it.
 		rand.Shuffle(len(days), func(i, j int) { days[i], days[j] = days[j], days[i] })
@@ -385,6 +389,22 @@ func (w *sampleWeek) book(rooms []models.Room, instructors []uint) (sampleSlot, 
 			w.instructors[sampleBooking{slot.instructorID, d, slot.hour}] = true
 		}
 		return slot, nil
+	}
+	// Random picks can miss the last free hours, so try each one, on a single
+	// weekday, before giving up.
+	for _, hour := range sampleHours {
+		for _, day := range sampleWeekdays {
+			for _, room := range rooms {
+				for _, instructorID := range instructors {
+					r, i := sampleBooking{room.ID, day, hour}, sampleBooking{instructorID, day, hour}
+					if w.rooms[r] || w.instructors[i] {
+						continue
+					}
+					w.rooms[r], w.instructors[i] = true, true
+					return sampleSlot{days: []rrule.Weekday{day}, hour: hour, roomID: room.ID, instructorID: instructorID}, nil
+				}
+			}
+		}
 	}
 	return sampleSlot{}, errors.New("no free hour for a room and an instructor")
 }

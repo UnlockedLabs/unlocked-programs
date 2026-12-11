@@ -47,15 +47,19 @@ func TestSeedDev(t *testing.T) {
 
 	require.ErrorContains(t, seedDev(t.Context(), db, time.Now()), "no admin at BCF")
 	gone := time.Now()
+	// Two instructors at each institution, as core's seeder has at least that
+	// many: one instructor's 56 weekly hours can be fewer than the classes
+	// ask for.
 	admins := []models.User{
 		{Username: "bcfteach", Email: "bcfteach@x", Role: users.FacilityAdmin, FacilityID: facilities[0].ID},
 		{Username: "bcfteach2", Email: "bcfteach2@x", Role: users.FacilityAdmin, FacilityID: facilities[0].ID},
 		{Username: "potositeach", Email: "potositeach@x", Role: users.FacilityAdmin, FacilityID: facilities[1].ID},
+		{Username: "potositeach2", Email: "potositeach2@x", Role: users.FacilityAdmin, FacilityID: facilities[1].ID},
 		{Username: "potosiold", Email: "potosiold@x", Role: users.FacilityAdmin, FacilityID: facilities[1].ID, DeactivatedAt: &gone},
 		{Username: "officeadmin", Email: "officeadmin@x", Role: users.FacilityAdmin, FacilityID: office.ID},
 	}
 	require.NoError(t, db.Create(&admins).Error)
-	teachesAt := map[uint]uint{admins[0].ID: facilities[0].ID, admins[1].ID: facilities[0].ID, admins[2].ID: facilities[1].ID}
+	teachesAt := map[uint]uint{admins[0].ID: facilities[0].ID, admins[1].ID: facilities[0].ID, admins[2].ID: facilities[1].ID, admins[3].ID: facilities[1].ID}
 
 	// A failure partway through adds nothing.
 	require.NoError(t, db.Migrator().RenameTable("program_class_events", "events_away"))
@@ -224,4 +228,32 @@ func TestSeedDev(t *testing.T) {
 		}
 	}
 
+}
+
+// book finds the one free hour left in a full week, however unlikely a random
+// pick is to land on it, and fails only once none is left.
+func TestSampleWeekBooksTheLastFreeHour(t *testing.T) {
+	rooms := []models.Room{{DatabaseFields: models.DatabaseFields{ID: 1}}}
+	var instructors []uint
+	for id := range uint(500) {
+		instructors = append(instructors, id+1)
+	}
+	last := sampleBooking{id: 500, day: rrule.WE, hour: 15}
+	week := newSampleWeek()
+	for _, id := range instructors {
+		for _, day := range sampleWeekdays {
+			for _, hour := range sampleHours {
+				if b := (sampleBooking{id, day, hour}); b != last {
+					week.instructors[b] = true
+				}
+			}
+		}
+	}
+
+	slot, err := week.book(rooms, instructors)
+	require.NoError(t, err)
+	assert.Equal(t, sampleSlot{days: []rrule.Weekday{rrule.WE}, hour: 15, roomID: 1, instructorID: 500}, slot)
+
+	_, err = week.book(rooms, instructors)
+	assert.ErrorContains(t, err, "no free hour")
 }
