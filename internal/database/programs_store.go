@@ -772,12 +772,13 @@ func (db *DB) GetProgramsOverviewTable(args *models.QueryContext, timeFilter int
 				LEFT JOIN (
 					SELECT pc2.program_id, COALESCE(SUM(CASE WHEN pc2.status = 'Active' THEN pc2.capacity ELSE 0 END), 0) AS total_capacity
 					FROM program_class_cohorts pc2
+					WHERE pc2.facility_id = %d
 					GROUP BY pc2.program_id
 				) AS class_stats ON class_stats.program_id = p.id
 				WHERE fp.facility_id = %d
 				GROUP BY p.id, class_stats.total_capacity
 			) AS mr ON mr.program_id = programs.id
-		`, args.FacilityID, args.FacilityID)
+		`, args.FacilityID, args.FacilityID, args.FacilityID)
 	} else {
 		currentMetricsSubquery = `
 			LEFT JOIN (
