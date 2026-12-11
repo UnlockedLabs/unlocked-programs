@@ -243,8 +243,6 @@ func (srv *server) classesInFacility(r *http.Request, claims *identity.Claims) b
 	if claims.CanSwitchFacility() {
 		return true
 	}
-	slices.Sort(classIDs)
-	classIDs = slices.Compact(classIDs)
 	var count int64
 	return srv.store.WithContext(r.Context()).
 		Table("program_class_cohorts").
