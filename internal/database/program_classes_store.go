@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,24 +16,20 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-type BulkCancelClaims interface {
-	GetUserID() uint
-	GetFacilityID() uint
-	GetTimezone() string
-}
-
-func parseDateRange(startDate, endDate string) (time.Time, time.Time, error) {
+// parseDateRange runs from the start of startDate to the end of endDate, both
+// days in loc, so a range picked as local days takes in their evening sessions.
+func parseDateRange(startDate, endDate string, loc *time.Location) (time.Time, time.Time, error) {
 	start, err := time.Parse("2006-01-02", startDate)
 	if err != nil {
 		return time.Time{}, time.Time{}, fmt.Errorf("invalid start date format: %w", err)
 	}
-	start = time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
+	start = time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, loc)
 
 	end, err := time.Parse("2006-01-02", endDate)
 	if err != nil {
 		return time.Time{}, time.Time{}, fmt.Errorf("invalid end date format: %w", err)
 	}
-	end = time.Date(end.Year(), end.Month(), end.Day(), 23, 59, 59, 999999999, time.UTC)
+	end = time.Date(end.Year(), end.Month(), end.Day(), 23, 59, 59, 999999999, loc)
 
 	return start, end, nil
 }
@@ -557,7 +554,25 @@ func (db *DB) GetInstructorNameByID(instructorID uint, facilityID uint, roles ..
 	return instructorName, nil
 }
 
-func (db *DB) GetClassesByInstructor(instructorID, facilityID int, startDate, endDate string) ([]models.InstructorClassData, error) {
+func (db *DB) GetClassesByInstructor(ctx *models.QueryContext, instructorID int, startDate, endDate string) ([]models.InstructorClassData, error) {
+	loc, err := time.LoadLocation(ctx.Timezone)
+	if err != nil {
+		return nil, NewDBError(err, "failed to load timezone")
+	}
+	start, end, err := parseDateRange(startDate, endDate, loc)
+	if err != nil {
+		return nil, NewDBError(err, err.Error())
+	}
+	sessions, err := db.instructorSessions(ctx, uint(instructorID), start, end)
+	if err != nil {
+		return nil, err
+	}
+	// Besides the instructor's own classes, list those they cover sessions in.
+	sessionClassIDs := make([]uint, 0, len(sessions))
+	for _, session := range sessions {
+		sessionClassIDs = append(sessionClassIDs, session.CohortID)
+	}
+
 	var classes []models.InstructorClassData
 
 	// Handle unassigned classes (instructorID = 0)
@@ -572,7 +587,7 @@ func (db *DB) GetClassesByInstructor(instructorID, facilityID int, startDate, en
 					0 as cancelled_sessions`, models.Enrolled).
 			Joins("JOIN program_classes cl ON cl.id = pc.class_id").
 			Joins("LEFT JOIN program_class_enrollments pce ON pce.cohort_id = pc.id").
-			Where("NOT EXISTS (SELECT 1 FROM program_class_events WHERE cohort_id = pc.id AND instructor_id IS NOT NULL) AND pc.facility_id = ?", facilityID).
+			Where("(NOT EXISTS (SELECT 1 FROM program_class_events WHERE cohort_id = pc.id AND instructor_id IS NOT NULL) OR pc.id IN ?) AND pc.facility_id = ?", sessionClassIDs, ctx.FacilityID).
 			Where("pc.status != ?", models.Cancelled).
 			Group("pc.id, cl.name").
 			Order("cl.name")
@@ -586,7 +601,7 @@ func (db *DB) GetClassesByInstructor(instructorID, facilityID int, startDate, en
 					0 as cancelled_sessions`, models.Enrolled).
 			Joins("JOIN program_classes cl ON cl.id = pc.class_id").
 			Joins("LEFT JOIN program_class_enrollments pce ON pce.cohort_id = pc.id").
-			Where("EXISTS (SELECT 1 FROM program_class_events WHERE cohort_id = pc.id AND instructor_id = ?) AND pc.facility_id = ?", instructorID, facilityID).
+			Where("(EXISTS (SELECT 1 FROM program_class_events WHERE cohort_id = pc.id AND instructor_id = ?) OR pc.id IN ?) AND pc.facility_id = ?", instructorID, sessionClassIDs, ctx.FacilityID).
 			Where("pc.status != ?", models.Cancelled).
 			Group("pc.id, cl.name").
 			Order("cl.name")
@@ -596,21 +611,19 @@ func (db *DB) GetClassesByInstructor(instructorID, facilityID int, startDate, en
 		return nil, newGetRecordsDBError(err, "program classes")
 	}
 
-	start, end, err := parseDateRange(startDate, endDate)
-	if err != nil {
-		return nil, NewDBError(err, err.Error())
-	}
-
 	for i := range classes {
-		totalSessions, upcomingSessions, cancelledSessions, sessionDates, err := db.calculateSessionCounts(classes[i].ID, start, end)
-		if err != nil {
-			return nil, err
+		for _, session := range sessions {
+			if session.CohortID != uint(classes[i].ID) {
+				continue
+			}
+			classes[i].SessionCount++
+			if session.IsCancelled {
+				classes[i].CancelledSessions++
+				continue
+			}
+			classes[i].UpcomingSessions++
+			classes[i].SessionDates = append(classes[i].SessionDates, session.StartTime.In(loc).Format("2006-01-02"))
 		}
-
-		classes[i].SessionCount = totalSessions
-		classes[i].UpcomingSessions = upcomingSessions
-		classes[i].CancelledSessions = cancelledSessions
-		classes[i].SessionDates = sessionDates
 
 		var event struct {
 			RecurrenceRule string `gorm:"column:recurrence_rule"`
@@ -638,71 +651,91 @@ func (db *DB) GetClassesByInstructor(instructorID, facilityID int, startDate, en
 	return classes, nil
 }
 
-func (db *DB) calculateSessionCounts(classID int, startDate, endDate time.Time) (int, int, int, []string, error) {
-
-	var events []struct {
-		models.ProgramClassEvent
-		Overrides []models.ProgramClassEventOverride `gorm:"foreignKey:EventID;references:ID"`
+// instructorSessions is the sessions the calendar shows instructorID teaching
+// at ctx's facility from start to end, earliest first: on their own schedule,
+// covering for another instructor, or moved into the range, but not ones a
+// substitute covers for them. Instructor 0 is sessions with no instructor.
+// Completed and cancelled classes are left out, as the Sessions tab can't
+// change them.
+func (db *DB) instructorSessions(ctx *models.QueryContext, instructorID uint, start, end time.Time) ([]models.FacilityProgramClassEvent, error) {
+	calendar, err := db.GetFacilityCalendar(ctx, &models.DateRange{Start: start, End: end}, 0)
+	if err != nil {
+		return nil, err
 	}
-
-	if err := db.Preload("Overrides").Where("cohort_id = ?", classID).Find(&events).Error; err != nil {
-		return 0, 0, 0, nil, newGetRecordsDBError(err, "class events")
+	var sessions []models.FacilityProgramClassEvent
+	for _, session := range calendar {
+		var sessionInstructor uint
+		if session.InstructorID != nil {
+			sessionInstructor = *session.InstructorID
+		}
+		// The calendar lists moved sessions whatever their date.
+		inRange := !session.StartTime.Before(start) && !session.StartTime.After(end)
+		changeable := session.ClassStatus != models.Completed && session.ClassStatus != models.Cancelled
+		if sessionInstructor == instructorID && inRange && changeable {
+			sessions = append(sessions, session)
+		}
 	}
-
-	var totalSessions, upcomingSessions, cancelledSessions int
-	var sessionDates []string
-
-	for _, event := range events {
-		rule, err := rrule.StrToRRule(event.RecurrenceRule)
-		if err != nil {
-			continue // Skip invalid rules
-		}
-
-		occurrences := rule.Between(startDate, endDate, true)
-		totalSessions += len(occurrences)
-
-		cancelledDates := make(map[string]bool)
-		cancelledInDateRange := 0
-		for _, override := range event.Overrides {
-			if override.IsCancelled {
-				overrideRule, err := rrule.StrToRRule(override.OverrideRrule)
-				if err != nil {
-					continue // Skip invalid override rules
-				}
-
-				overrideOccurrences := overrideRule.Between(startDate, endDate, true)
-				cancelledInDateRange += len(overrideOccurrences)
-
-				for _, occ := range overrideOccurrences {
-					cancelledDates[occ.Format("2006-01-02")] = true
-				}
-			}
-		}
-
-		actualUpcoming := 0
-		for _, occurrence := range occurrences {
-			dateStr := occurrence.Format("2006-01-02")
-			if !cancelledDates[dateStr] {
-				actualUpcoming++
-				sessionDates = append(sessionDates, dateStr)
-			}
-		}
-		upcomingSessions += actualUpcoming
-
-		cancelledSessions += cancelledInDateRange
-	}
-
-	return totalSessions, upcomingSessions, cancelledSessions, sessionDates, nil
+	slices.SortFunc(sessions, func(a, b models.FacilityProgramClassEvent) int {
+		return a.StartTime.Compare(*b.StartTime)
+	})
+	return sessions, nil
 }
 
-func (db *DB) BulkCancelSessions(req *models.BulkCancelSessionsRequest, facilityID int, claims BulkCancelClaims) (*models.BulkCancelSessionsResponse, error) {
-	ctx := context.Background()
-
+func (db *DB) BulkCancelSessions(ctx *models.QueryContext, req *models.BulkCancelSessionsRequest) (*models.BulkCancelSessionsResponse, error) {
 	if err := Validate().Struct(req); err != nil {
 		return nil, NewDBError(err, "bulk cancel sessions validation error")
 	}
 
-	tx := db.WithContext(ctx).Begin()
+	userLocation, err := time.LoadLocation(ctx.Timezone)
+	if err != nil {
+		return nil, NewDBError(err, "failed to load timezone")
+	}
+
+	start, end, err := parseDateRange(req.StartDate, req.EndDate, userLocation)
+	if err != nil {
+		return nil, NewDBError(err, err.Error())
+	}
+
+	sessions, err := db.instructorSessions(ctx, uint(req.InstructorID), start, end)
+	if err != nil {
+		return nil, err
+	}
+	if len(sessions) == 0 {
+		return &models.BulkCancelSessionsResponse{
+			Success:      false,
+			SessionCount: 0,
+			ClassCount:   0,
+			StudentCount: 0,
+			Classes:      []models.AffectedClass{},
+		}, nil
+	}
+
+	var toCancel []models.FacilityProgramClassEvent
+	for _, session := range sessions {
+		if !session.IsCancelled {
+			toCancel = append(toCancel, session)
+		}
+	}
+	alreadyCancelledCount := len(sessions) - len(toCancel)
+
+	affected := make(map[uint]*models.AffectedClass)
+	var classIDs []uint
+	for _, session := range toCancel {
+		class, ok := affected[session.CohortID]
+		if !ok {
+			class = &models.AffectedClass{ClassID: int(session.CohortID), ClassName: session.ClassName}
+			affected[session.CohortID] = class
+			classIDs = append(classIDs, session.CohortID)
+		}
+		class.CancelledSessions++
+	}
+
+	countMap, err := db.GetActiveEnrollmentCountsForClasses(ctx, classIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	tx := db.WithContext(ctx.Ctx).Begin()
 	if tx.Error != nil {
 		return nil, newUpdateDBError(tx.Error, "begin transaction")
 	}
@@ -716,229 +749,43 @@ func (db *DB) BulkCancelSessions(req *models.BulkCancelSessionsRequest, facility
 		}
 	}()
 
-	start, end, err := parseDateRange(req.StartDate, req.EndDate)
-	if err != nil {
-		tx.Rollback()
-		return nil, NewDBError(err, err.Error())
-	}
-
-	var baseEvents []models.ProgramClassEvent
-	var query *gorm.DB
-	if req.InstructorID == 0 {
-		query = tx.Table("program_class_events pce").
-			Select("pce.*").
-			Joins("INNER JOIN program_class_cohorts pc ON pc.id = pce.cohort_id").
-			Where("pce.instructor_id IS NULL AND pc.facility_id = ?", facilityID)
-	} else {
-		query = tx.Table("program_class_events pce").
-			Select("pce.*").
-			Joins("INNER JOIN program_class_cohorts pc ON pc.id = pce.cohort_id").
-			Where("pce.instructor_id = ? AND pc.facility_id = ?", req.InstructorID, facilityID)
-	}
-
-	if err := query.Find(&baseEvents).Error; err != nil {
-		tx.Rollback()
-		return nil, newGetRecordsDBError(err, "class events")
-	}
-
-	var eventInstances []struct {
-		Event      models.ProgramClassEvent
-		Occurrence time.Time
-	}
-	for _, baseEvent := range baseEvents {
-		rule, err := baseEvent.GetRRule()
-		if err != nil {
-			continue
-		}
-		occurrences := rule.Between(start, end, true)
-		firstOccurrence := rule.After(time.Time{}, false)
-		canonicalHour, canonicalMinute := GetCanonicalHourAndMinute([]time.Time{firstOccurrence}, claims.GetTimezone())
-		userLocation, _ := time.LoadLocation(claims.GetTimezone())
-		for _, occurrence := range occurrences {
-			consistentOccurrence := time.Date(
-				occurrence.Year(),
-				occurrence.Month(),
-				occurrence.Day(),
-				canonicalHour,
-				canonicalMinute,
-				0,
-				0,
-				userLocation,
-			).UTC()
-			eventInstances = append(eventInstances, struct {
-				Event      models.ProgramClassEvent
-				Occurrence time.Time
-			}{
-				Event:      baseEvent,
-				Occurrence: consistentOccurrence,
-			})
-		}
-	}
-
-	if len(eventInstances) == 0 {
-		if err := tx.Rollback().Error; err != nil {
-			log.WithError(err).Error("Error rolling back transaction in BulkCancelSessions")
-		}
-		return &models.BulkCancelSessionsResponse{
-			Success:      false,
-			SessionCount: 0,
-			ClassCount:   0,
-			StudentCount: 0,
-			Classes:      []models.AffectedClass{},
-		}, nil
-	}
-
-	// Get unique classes affected and count cancelled sessions
-	classMap := make(map[int]*models.AffectedClass)
-	for _, instance := range eventInstances {
-		if _, exists := classMap[int(instance.Event.CohortID)]; !exists {
-			classMap[int(instance.Event.CohortID)] = &models.AffectedClass{
-				ClassID:           int(instance.Event.CohortID),
-				ClassName:         "",
-				UpcomingSessions:  0,
-				CancelledSessions: 0,
-				StudentCount:      0,
-			}
-		}
-		classMap[int(instance.Event.CohortID)].CancelledSessions++
-	}
-
-	classIDs := make([]uint, 0, len(classMap))
-	for classID := range classMap {
-		classIDs = append(classIDs, uint(classID))
-	}
-
-	countMap, err := db.GetActiveEnrollmentCountsForClasses(&models.QueryContext{Ctx: ctx}, classIDs)
-	if err != nil {
-		tx.Rollback()
-		return nil, err
-	}
-
-	type classInfo struct {
-		ID   int    `gorm:"column:id"`
-		Name string `gorm:"column:name"`
-	}
-	var classInfos []classInfo
-	if err := tx.Table("program_class_cohorts c").
-		Joins("JOIN program_classes pc ON pc.id = c.class_id").
-		Select("c.id AS id, pc.name AS name").
-		Where("c.id IN ?", classIDs).
-		Scan(&classInfos).Error; err != nil {
-		tx.Rollback()
-		return nil, newGetRecordsDBError(err, "class names")
-	}
-
-	nameMap := make(map[int]string)
-	for _, info := range classInfos {
-		nameMap[info.ID] = info.Name
-	}
-
-	for classID := range classMap {
-		classMap[classID].StudentCount = countMap[uint(classID)]
-		classMap[classID].ClassName = nameMap[classID]
-	}
-
-	existingOverridesMap := make(map[uint]map[string]bool)
-
-	eventIDs := make([]uint, 0, len(eventInstances))
-	rruleMap := make(map[string]bool)
-	for _, instance := range eventInstances {
-		eventIDs = append(eventIDs, instance.Event.ID)
-		overrideRrule := fmt.Sprintf("DTSTART:%s\nRRULE:FREQ=DAILY;COUNT=1",
-			instance.Occurrence.Format("20060102T150405Z"))
-		rruleMap[overrideRrule] = true
-	}
-
-	if len(eventIDs) > 0 {
-		var existingOverrides []models.ProgramClassEventOverride
-		rruleList := make([]string, 0, len(rruleMap))
-		for rrule := range rruleMap {
-			rruleList = append(rruleList, rrule)
-		}
-
-		if err := tx.Table("program_class_event_overrides").
-			Where("event_id IN ? AND override_rrule IN ? AND is_cancelled = ? AND deleted_at IS NULL",
-				eventIDs, rruleList, true).
-			Find(&existingOverrides).Error; err != nil {
-			tx.Rollback()
-			return nil, newGetRecordsDBError(err, "existing overrides")
-		}
-
-		for _, override := range existingOverrides {
-			if existingOverridesMap[override.EventID] == nil {
-				existingOverridesMap[override.EventID] = make(map[string]bool)
-			}
-			existingOverridesMap[override.EventID][override.OverrideRrule] = true
-		}
-	}
-	var newCancellations []struct {
-		Event      models.ProgramClassEvent
-		Occurrence time.Time
-	}
-	var alreadyCancelled []struct {
-		Event      models.ProgramClassEvent
-		Occurrence time.Time
-	}
-
-	for _, instance := range eventInstances {
-		overrideRrule := fmt.Sprintf("DTSTART:%s\nRRULE:FREQ=DAILY;COUNT=1",
-			instance.Occurrence.Format("20060102T150405Z"))
-
-		// Check if this override already exists
-		if eventOverrides, exists := existingOverridesMap[instance.Event.ID]; exists {
-			if eventOverrides[overrideRrule] {
-				// Already cancelled
-				alreadyCancelled = append(alreadyCancelled, instance)
-				continue
-			}
-		}
-		newCancellations = append(newCancellations, instance)
-	}
-
-	classMap = make(map[int]*models.AffectedClass)
-	for _, instance := range newCancellations {
-		if _, exists := classMap[int(instance.Event.CohortID)]; !exists {
-			classMap[int(instance.Event.CohortID)] = &models.AffectedClass{
-				ClassID:           int(instance.Event.CohortID),
-				ClassName:         "",
-				UpcomingSessions:  0,
-				CancelledSessions: 0,
-				StudentCount:      0,
-			}
-		}
-		classMap[int(instance.Event.CohortID)].CancelledSessions++
-	}
-
-	for classID := range classMap {
-		classMap[classID].StudentCount = countMap[uint(classID)]
-		classMap[classID].ClassName = nameMap[classID]
-	}
-
 	var overrides []models.ProgramClassEventOverride
 	var auditEntries []models.ChangeLogEntry
-	for _, instance := range newCancellations {
-		overrideRrule := fmt.Sprintf("DTSTART:%s\nRRULE:FREQ=DAILY;COUNT=1",
-			instance.Occurrence.Format("20060102T150405Z"))
+	for _, session := range toCancel {
+		if session.IsOverride {
+			// A session with a room change or a substitute, or one moved by
+			// Reschedule, already has an override: cancel it in place, as the
+			// Sessions tab does.
+			if err := tx.Model(&models.ProgramClassEventOverride{}).
+				Where("id = ?", session.OverrideID).
+				Updates(map[string]any{"is_cancelled": true, "reason": req.Reason}).Error; err != nil {
+				tx.Rollback()
+				return nil, newUpdateDBError(err, "event override")
+			}
+		} else {
+			overrides = append(overrides, models.ProgramClassEventOverride{
+				EventID:       session.ID,
+				OverrideRrule: fmt.Sprintf("DTSTART:%s\nRRULE:FREQ=DAILY;COUNT=1", session.StartTime.UTC().Format("20060102T150405Z")),
+				Duration:      session.Duration,
+				RoomID:        session.RoomID,
+				IsCancelled:   true,
+				Reason:        StringPtr(req.Reason),
+			})
+		}
 
-		overrides = append(overrides, models.ProgramClassEventOverride{
-			EventID:       instance.Event.ID,
-			OverrideRrule: overrideRrule,
-			Duration:      instance.Event.Duration,
-			RoomID:        instance.Event.RoomID,
-			IsCancelled:   true,
-			Reason:        StringPtr(req.Reason),
-		})
-
-		oldStatus := "Scheduled"
-		newStatus := "Cancelled"
+		// Log the session the way the Sessions tab does, in local time. The
+		// Audit History reads the date straight from the rule, so the UTC
+		// override rule would show the next day for an evening session.
+		sessionRrule := fmt.Sprintf("DTSTART;TZID=%s:%s\nRRULE:FREQ=DAILY;COUNT=1",
+			userLocation, session.StartTime.In(userLocation).Format("20060102T150405"))
 
 		auditEntry := models.NewChangeLogEntry(
 			models.TableNameCohort,
-			"status",
-			&oldStatus,
-			&newStatus,
-			instance.Event.CohortID,
-			claims.GetUserID(),
+			"event_cancelled",
+			StringPtr(""),
+			&sessionRrule,
+			session.CohortID,
+			ctx.UserID,
 		)
 		auditEntries = append(auditEntries, *auditEntry)
 	}
@@ -963,34 +810,48 @@ func (db *DB) BulkCancelSessions(req *models.BulkCancelSessionsRequest, facility
 		}
 	}
 
+	// Clean up as the Sessions tab does: a cancelled session keeps no
+	// attendance, and each class's dates follow its remaining sessions.
+	for _, session := range toCancel {
+		sessionDate := session.StartTime.In(userLocation).Format("2006-01-02")
+		if err := deleteEventAttedanceByDate(tx, session.ID, sessionDate); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+	}
+	for _, classID := range classIDs {
+		if err := db.syncClassDateBoundaries(tx, classID); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+	}
+
 	if err := tx.Commit().Error; err != nil {
 		return nil, newUpdateDBError(err, "commit transaction")
 	}
 
-	var affectedClasses []models.AffectedClass
-	for _, class := range classMap {
+	affectedClasses := make([]models.AffectedClass, 0, len(classIDs))
+	totalStudents := 0
+	for _, classID := range classIDs {
+		class := affected[classID]
+		class.StudentCount = countMap[classID]
+		totalStudents += class.StudentCount
 		affectedClasses = append(affectedClasses, *class)
 	}
 
-	totalStudents := 0
-	for _, class := range affectedClasses {
-		totalStudents += class.StudentCount
-	}
-
-	alreadyCancelledCount := len(alreadyCancelled)
 	var message string
 	if alreadyCancelledCount > 0 {
-		if len(newCancellations) == 0 {
+		if len(toCancel) == 0 {
 			message = fmt.Sprintf("All %d sessions in the selected range were already cancelled.", alreadyCancelledCount)
 		} else {
 			message = fmt.Sprintf("Successfully cancelled %d sessions. %d sessions were already cancelled and were skipped.",
-				len(newCancellations), alreadyCancelledCount)
+				len(toCancel), alreadyCancelledCount)
 		}
 	}
 
 	response := &models.BulkCancelSessionsResponse{
 		Success:               true,
-		SessionCount:          len(newCancellations),
+		SessionCount:          len(toCancel),
 		ClassCount:            len(affectedClasses),
 		StudentCount:          totalStudents,
 		AlreadyCancelledCount: alreadyCancelledCount,

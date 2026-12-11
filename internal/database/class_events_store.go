@@ -529,7 +529,12 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 			return err
 		}
 
-		baseStart := rRule.OrigOptions.Dtstart.In(time.UTC)
+		// Work in the schedule's own zone: Postgres saves start_dt and end_dt as
+		// the date in a time's own zone, and a cancel may be saved in UTC or
+		// local time. An evening session's UTC date is the next day.
+		scheduleLocation := rRule.OrigOptions.Dtstart.Location()
+
+		baseStart := rRule.OrigOptions.Dtstart
 		if originalBaseStart.IsZero() || baseStart.Before(originalBaseStart) {
 			originalBaseStart = baseStart
 		}
@@ -559,7 +564,7 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 				continue
 			}
 
-			overrideDate := occurrences[0].In(time.UTC)
+			overrideDate := occurrences[0].In(scheduleLocation)
 			if override.IsCancelled {
 				cancelledDates[overrideDate.Format("2006-01-02")] = true
 				continue
@@ -572,7 +577,7 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 		}
 
 		for _, occurrence := range baseOccurrences {
-			if !cancelledDates[occurrence.Format("2006-01-02")] {
+			if !cancelledDates[occurrence.In(scheduleLocation).Format("2006-01-02")] {
 				allDates = append(allDates, occurrence)
 			}
 		}
