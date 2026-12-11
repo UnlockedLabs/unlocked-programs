@@ -26,9 +26,9 @@ type route struct {
 	Access accessLevel
 	// UserParam names the path parameter that holds the user a route is about,
 	// such as "id" in "GET /api/program-users/{id}/programs". Then only admins
-	// who can see that user may call the route: department and system admins
-	// see everyone, facility admins their own facility's users. With anyUser,
-	// the user themself may too.
+	// who can see that user may call the route: admins who see every facility
+	// see everyone, institution admins their own facility's users. With
+	// anyUser, the user themself may too.
 	UserParam string
 	// Allow is the route's own access check, such as a class in the caller's
 	// facility. It runs after UserParam's, and the caller needs to pass both.

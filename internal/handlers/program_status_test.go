@@ -18,7 +18,7 @@ const programStatusPath = "/api/programs/%d/status"
 func TestProgramStatusRejectsBadBodies(t *testing.T) {
 	ts, client, srv, lms := newRouteTest(t)
 	w := seedPrograms(t, srv.store, lms)
-	admin := w.claims(w.facAdmin)
+	admin := w.claims(w.deptAdmin)
 
 	bodies := map[string]any{
 		"empty object":          map[string]any{},
@@ -52,7 +52,7 @@ func TestProgramStatusRejectsBadBodies(t *testing.T) {
 func TestProgramStatusValidBodies(t *testing.T) {
 	ts, client, srv, lms := newRouteTest(t)
 	w := seedPrograms(t, srv.store, lms)
-	admin := w.claims(w.facAdmin)
+	admin := w.claims(w.deptAdmin)
 	patch := func(id int, body any) routeResponse {
 		return call(t, ts, client, admin, http.MethodPatch, fmt.Sprintf(programStatusPath, id), body)
 	}
@@ -110,7 +110,7 @@ func TestProgramStatusValidBodies(t *testing.T) {
 func TestProgramStatusMalformedJSONKeepsGenericMessage(t *testing.T) {
 	ts, client, srv, lms := newRouteTest(t)
 	w := seedPrograms(t, srv.store, lms)
-	claims, err := json.Marshal(w.claims(w.facAdmin))
+	claims, err := json.Marshal(w.claims(w.deptAdmin))
 	require.NoError(t, err)
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPatch, ts.URL+fmt.Sprintf(programStatusPath, 4), strings.NewReader(`{"is_active":`))

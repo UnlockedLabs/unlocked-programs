@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/UnlockedLabs/unlocked-contracts/features"
-	"github.com/UnlockedLabs/unlocked-contracts/users"
+	"github.com/UnlockedLabs/unlocked-contracts/identity"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 )
 
@@ -37,13 +37,12 @@ func (srv *server) handleIndexPrograms(w http.ResponseWriter, r *http.Request, l
 
 func (srv *server) handleIndexProgramsFacilitiesStats(w http.ResponseWriter, r *http.Request, log sLog) error {
 	args := getQueryContext(r)
-	adminRole := claimsFrom(r).Role
 	timeFilter, err := strconv.Atoi(r.URL.Query().Get("days"))
 	if err != nil {
 		timeFilter = -1
 	}
 	var programs models.ProgramsFacilitiesStats
-	if adminRole == users.FacilityAdmin {
+	if !claimsFrom(r).CanSwitchFacility() {
 		programs, err = srv.store.GetProgramsFacilityStats(&args, timeFilter)
 	} else {
 		programs, err = srv.store.GetProgramsFacilitiesStats(&args, timeFilter)
@@ -59,7 +58,9 @@ func (srv *server) handleIndexProgramsFacilitiesStats(w http.ResponseWriter, r *
 func (srv *server) handleIndexProgramsOverviewTable(w http.ResponseWriter, r *http.Request, log sLog) error {
 	args := getQueryContext(r)
 	claims := claimsFrom(r)
-	adminRole := claims.Role
+	// An admin at an institution sees its programs; one who sees every
+	// facility sees them all.
+	ownFacility := !claims.CanSwitchFacility()
 	timeFilter, err := strconv.Atoi(r.URL.Query().Get("days"))
 	if err != nil {
 		timeFilter = -1
@@ -71,20 +72,20 @@ func (srv *server) handleIndexProgramsOverviewTable(w http.ResponseWriter, r *ht
 			filters[strings.TrimPrefix(key, "filter_")] = values[0]
 		}
 	}
-	programs, err := srv.store.GetProgramsOverviewTable(&args, timeFilter, includeArchived, adminRole, filters)
+	programs, err := srv.store.GetProgramsOverviewTable(&args, timeFilter, includeArchived, ownFacility, filters)
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
 	for i := range programs {
 		programs[i].Source = "unlocked"
 	}
-	if adminRole != users.FacilityAdmin {
+	if !ownFacility {
 		if err := srv.addFacilityNames(r.Context(), programs); err != nil {
 			return newDatabaseServiceError(err)
 		}
 	}
 	if claims.HasFeature(features.ProviderPlatforms) {
-		if canvasPrograms, canvasErr := srv.getCanvasProviderPrograms(args.FacilityID, adminRole); canvasErr != nil {
+		if canvasPrograms, canvasErr := srv.getCanvasProviderPrograms(args.FacilityID, ownFacility); canvasErr != nil {
 			log.errorf("failed to fetch canvas provider programs: %v", canvasErr)
 		} else {
 			canvasPrograms = filterCanvasPrograms(canvasPrograms, &args, filters)
@@ -171,8 +172,12 @@ func (srv *server) handleCreateProgram(w http.ResponseWriter, r *http.Request, l
 	if err != nil {
 		return newJSONReqBodyServiceError(err)
 	}
-	if len(program.Facilities) == 0 {
-		program.Facilities = []int{int(claims.FacilityID)}
+	program.Facilities, err = programFacilities(claims, program.Facilities)
+	if err != nil {
+		return err
+	}
+	if err := srv.requireInstitutions(models.IterMap(func(id int) uint { return uint(id) }, program.Facilities)...); err != nil {
+		return err
 	}
 
 	newProg := models.Program{
@@ -202,6 +207,26 @@ func (srv *server) handleCreateProgram(w http.ResponseWriter, r *http.Request, l
 	return writeJsonResponse(w, http.StatusCreated, newProg)
 }
 
+// programFacilities is where a program an admin saves is offered. An admin at
+// an institution offers programs only there, so their list may name no other
+// facility and an empty one means theirs. An admin who sees every facility
+// must choose at least one.
+func programFacilities(claims *identity.Claims, ids []int) ([]int, error) {
+	if claims.CanSwitchFacility() {
+		if len(ids) == 0 {
+			return nil, newBadRequestServiceError(errors.New("no facilities"), "Choose at least one facility")
+		}
+		return ids, nil
+	}
+	for _, id := range ids {
+		if uint(id) != claims.FacilityID {
+			return nil, newForbiddenServiceError(errors.New("facility outside the admin's own"),
+				"You can only offer programs at your own facility")
+		}
+	}
+	return []int{int(claims.FacilityID)}, nil
+}
+
 func (srv *server) handleUpdateProgram(w http.ResponseWriter, r *http.Request, log sLog) error {
 	claims := claimsFrom(r)
 	var programForm ProgramForm
@@ -212,6 +237,13 @@ func (srv *server) handleUpdateProgram(w http.ResponseWriter, r *http.Request, l
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
 		return newInvalidIdServiceError(err, "program ID")
+	}
+	programForm.Facilities, err = programFacilities(claims, programForm.Facilities)
+	if err != nil {
+		return err
+	}
+	if err := srv.requireInstitutions(models.IterMap(func(id int) uint { return uint(id) }, programForm.Facilities)...); err != nil {
+		return err
 	}
 	programID := uint(id)
 	theProg := models.Program{

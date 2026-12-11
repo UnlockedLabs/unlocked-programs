@@ -11,6 +11,7 @@ import (
 
 	"github.com/UnlockedLabs/unlocked-contracts/features"
 	"github.com/UnlockedLabs/unlocked-contracts/identity"
+	"github.com/UnlockedLabs/unlocked-contracts/permissions"
 	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	"github.com/stretchr/testify/require"
@@ -355,5 +356,55 @@ func TestProgramCostNotInOtherAnswers(t *testing.T) {
 				require.NotContains(t, lower, leak, "%s as %s", path, c.Username)
 			}
 		}
+	}
+}
+
+// The cost routes check the Program Costs screen, not Programs, and still
+// pass only Admin location and system admins.
+func TestProgramCostPermission(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+
+	// as is c with these grants and the Programs and Program Costs screens'
+	// permissions on.
+	as := func(c *identity.Claims, grants map[permissions.Screen]permissions.Grant) *identity.Claims {
+		c.Permissions = grants
+		c.EnforcedScreens = []permissions.Screen{permissions.Programs, permissions.Costs}
+		return c
+	}
+	all := permissions.Grant{Add: true, Edit: true, Delete: true}
+	programsOnly := map[permissions.Screen]permissions.Grant{permissions.Programs: all}
+	viewOnly := map[permissions.Screen]permissions.Grant{permissions.Costs: {}}
+	canAdd := map[permissions.Screen]permissions.Grant{permissions.Costs: {Add: true}}
+	canEdit := map[permissions.Screen]permissions.Grant{permissions.Costs: {Edit: true}}
+	allCosts := map[permissions.Screen]permissions.Grant{permissions.Costs: all}
+
+	tests := []struct {
+		name   string
+		claims *identity.Claims
+		method string
+		path   string
+		action permissions.Action // what a denied request was refused
+		status int
+	}{
+		{"Programs alone can't view costs", as(w.claims(w.deptAdmin), programsOnly), http.MethodGet, "/api/programs/1/costs", permissions.View, http.StatusForbidden},
+		{"Programs alone can't view a cost", as(w.claims(w.deptAdmin), programsOnly), http.MethodGet, "/api/programs/1/costs/1", permissions.View, http.StatusForbidden},
+		{"a view grant can view", as(w.claims(w.deptAdmin), viewOnly), http.MethodGet, "/api/programs/1/costs", "", http.StatusOK},
+		{"a view grant can't add", as(w.claims(w.deptAdmin), viewOnly), http.MethodPost, "/api/programs/1/costs", permissions.Add, http.StatusForbidden},
+		{"an add grant can't edit", as(w.claims(w.deptAdmin), canAdd), http.MethodPatch, "/api/programs/1/costs/1", permissions.Edit, http.StatusForbidden},
+		{"an add grant can add", as(w.claims(w.deptAdmin), canAdd), http.MethodPost, "/api/programs/1/costs", "", http.StatusBadRequest},
+		{"an edit grant can edit", as(w.claims(w.deptAdmin), canEdit), http.MethodPatch, "/api/programs/1/costs/1", "", http.StatusNotFound},
+		{"a facility admin with the grant still can't", as(w.claims(w.facAdmin), allCosts), http.MethodGet, "/api/programs/1/costs", "", http.StatusUnauthorized},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := call(t, ts, client, tt.claims, tt.method, tt.path, map[string]any{})
+			require.Equal(t, tt.status, resp.status, resp.body)
+			if tt.action != "" {
+				var body resource[permissionDenied]
+				require.NoError(t, json.Unmarshal([]byte(resp.body), &body))
+				require.Equal(t, permissionDenied{Screen: permissions.Costs, Action: tt.action}, body.Data)
+			}
+		})
 	}
 }

@@ -1,6 +1,9 @@
 package database
 
-import "github.com/UnlockedLabs/unlocked-programs/internal/models"
+import (
+	"github.com/UnlockedLabs/unlocked-contracts/users"
+	"github.com/UnlockedLabs/unlocked-programs/internal/models"
+)
 
 func (db *DB) GetClassDashboardMetrics(ctx *models.QueryContext, facilityID *uint) (models.ClassDashboardMetrics, error) {
 	var metrics models.ClassDashboardMetrics
@@ -144,8 +147,8 @@ func (db *DB) GetFacilityHealthSummaries(ctx *models.QueryContext, facilityID *u
 		LEFT JOIN program_class_enrollments pce
 			ON pce.cohort_id = pc.id
 			AND pce.enrollment_status = ?
-		WHERE f.deleted_at IS NULL `
-	args := []any{models.Active, models.Enrolled}
+		WHERE f.deleted_at IS NULL AND f.location_type = ? `
+	args := []any{models.Active, models.Enrolled, users.Institution}
 	if facilityID != nil {
 		query += " AND f.id = ? "
 		args = append(args, *facilityID)

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -698,12 +697,14 @@ func applyRateFilter(tx *gorm.DB, rateExpr string, val string) *gorm.DB {
 	return tx
 }
 
-func (db *DB) GetProgramsOverviewTable(args *models.QueryContext, timeFilter int, includeArchived bool, adminRole users.Role, filters map[string]string) ([]models.ProgramsOverviewTable, error) {
+// GetProgramsOverviewTable lists programs with their metrics. When
+// facilityScoped, it lists only args.FacilityID's programs and their counts
+// there.
+func (db *DB) GetProgramsOverviewTable(args *models.QueryContext, timeFilter int, includeArchived bool, facilityScoped bool, filters map[string]string) ([]models.ProgramsOverviewTable, error) {
 	var programsTable []models.ProgramsOverviewTable
 
 	baseQuery := db.WithContext(args.Ctx).Model(&models.Program{})
 
-	facilityScoped := adminRole == users.FacilityAdmin
 	var selectFields string
 	if facilityScoped {
 		selectFields = `

@@ -76,6 +76,7 @@ func TestAuditFieldPopulation(t *testing.T) {
 	updateData := map[string]interface{}{
 		"name":        "Updated Audit Program",
 		"description": "Updated program description",
+		"facilities":  []uint{1},
 	}
 
 	updateResp := NewRequest[map[string]interface{}](env.Client, t, "PATCH", fmt.Sprintf("/api/programs/%d", createdProgramID), updateData).
@@ -180,7 +181,8 @@ func TestAuditFieldsWithDifferentUsers(t *testing.T) {
 	}
 
 	updateData := map[string]interface{}{
-		"name": "Updated by Second User",
+		"name":       "Updated by Second User",
+		"facilities": []uint{1},
 	}
 
 	updateResp := NewRequest[map[string]interface{}](env.Client, t, "PATCH", fmt.Sprintf("/api/programs/%d", createdProgram.ID), updateData).
