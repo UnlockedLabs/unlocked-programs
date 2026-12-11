@@ -1123,20 +1123,27 @@ func TestBulkCancelSessionsCleanup(t *testing.T) {
 	require.True(t, class.EndDt.Equal(time.Date(2026, 1, 5, 9, 0, 0, 0, bt.chicago)), "end date %s", class.EndDt)
 }
 
-// TestCancelLastEveningSessionMovesEndDate checks that cancelling a class's
-// last session moves its end date back when the session is in the evening,
-// whose UTC date is the next day, from the Sessions tab and by bulk cancel.
-func TestCancelLastEveningSessionMovesEndDate(t *testing.T) {
+// TestEveningSessionClassDates checks that changing a class's sessions sets
+// its start and end dates to the days of its first and last sessions in the
+// schedule's time zone, when they are in the evening, whose UTC date is the
+// next day. Postgres keeps only the date of the time in its own zone, so the
+// test reads the dates the same way.
+func TestEveningSessionClassDates(t *testing.T) {
 	tests := []struct {
-		name   string
-		cancel func(t *testing.T, bt *bulkCancelTest)
+		name      string
+		change    func(t *testing.T, bt *bulkCancelTest)
+		wantStart string
+		wantEnd   string
 	}{
-		{"sessions_tab", func(t *testing.T, bt *bulkCancelTest) {
+		{"cancel_last_from_sessions_tab", func(t *testing.T, bt *bulkCancelTest) {
 			bt.changeSession(t, 1, map[string]any{"date": "2026-02-23", "is_cancelled": true, "reason": "Instructor unavailable"})
-		}},
-		{"bulk_cancel", func(t *testing.T, bt *bulkCancelTest) {
+		}, "2026-01-05", "2026-02-16"},
+		{"cancel_last_by_bulk_cancel", func(t *testing.T, bt *bulkCancelTest) {
 			bt.bulkCancel(t, "2026-02-23", "2026-02-23")
-		}},
+		}, "2026-01-05", "2026-02-16"},
+		{"move_last_to_a_later_evening", func(t *testing.T, bt *bulkCancelTest) {
+			bt.changeSession(t, 1, map[string]any{"date": "2026-02-23", "new_date": "2026-02-24", "new_start_time": "19:00", "new_end_time": "20:00"})
+		}, "2026-01-05", "2026-02-24"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1144,12 +1151,13 @@ func TestCancelLastEveningSessionMovesEndDate(t *testing.T) {
 			require.NoError(t, bt.srv.store.Exec(`UPDATE program_class_events SET recurrence_rule = ? WHERE id = 1`,
 				"DTSTART;TZID=America/Chicago:20260105T190000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=8").Error)
 
-			tt.cancel(t, bt)
+			tt.change(t, bt)
 
 			var class models.ProgramClassCohort
 			require.NoError(t, bt.srv.store.First(&class, 1).Error)
 			require.NotNil(t, class.EndDt)
-			require.True(t, class.EndDt.Equal(time.Date(2026, 2, 16, 19, 0, 0, 0, bt.chicago)), "end date %s", class.EndDt)
+			require.Equal(t, tt.wantStart, class.StartDt.Format("2006-01-02"), "start date")
+			require.Equal(t, tt.wantEnd, class.EndDt.Format("2006-01-02"), "end date")
 		})
 	}
 }
