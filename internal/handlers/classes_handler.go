@@ -398,19 +398,6 @@ func (srv *server) handleGetProgramClassOutcomes(w http.ResponseWriter, r *http.
 	return writeJsonResponse(w, http.StatusOK, outcome)
 }
 
-func (srv *server) handleGetMissingAttendance(w http.ResponseWriter, r *http.Request, log sLog) error {
-	id, err := strconv.Atoi(r.PathValue("cohort_id"))
-	if err != nil {
-		return newInvalidIdServiceError(err, "class ID")
-	}
-	args := getQueryContext(r)
-	totalMissing, err := srv.store.GetMissingAttendance(id, &args)
-	if err != nil {
-		return newDatabaseServiceError(err)
-	}
-	return writeJsonResponse(w, http.StatusOK, totalMissing)
-}
-
 func (srv *server) handleGetMissingAttendanceForFacility(w http.ResponseWriter, r *http.Request, log sLog) error {
 	args := getQueryContext(r)
 	facility := r.URL.Query().Get("facility")
