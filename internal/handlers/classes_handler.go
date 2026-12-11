@@ -487,7 +487,11 @@ func (srv *server) handleGetClassesByInstructor(w http.ResponseWriter, r *http.R
 		return newBadRequestServiceError(nil, "start_date and end_date are required")
 	}
 
-	classes, err := srv.store.GetClassesByInstructor(instructorId, int(claims.FacilityID), startDate, endDate)
+	// The instructor picker lists the caller's own facility, which a statewide
+	// admin's query context leaves out.
+	ctx := getQueryContext(r)
+	ctx.FacilityID = claims.FacilityID
+	classes, err := srv.store.GetClassesByInstructor(&ctx, instructorId, startDate, endDate)
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
@@ -506,7 +510,7 @@ func (srv *server) handleBulkCancelSessions(w http.ResponseWriter, r *http.Reque
 	// Instructors live on program_class_events, not on the cohort (id751 moved the
 	// column), so validate against the same source the instructor picker draws from:
 	// facility users with an instructor role. InstructorID 0 is the picker's
-	// "Unassigned" option, which BulkCancelSessions handles as "events with no
+	// "Unassigned" option, which BulkCancelSessions handles as "sessions with no
 	// instructor" -- there is no user row to check for it.
 	if req.InstructorID != 0 {
 		var count int64
@@ -525,9 +529,12 @@ func (srv *server) handleBulkCancelSessions(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	claimsAdapter := &BulkCancelClaimsAdapter{Claims: claims}
-
-	response, err := srv.store.BulkCancelSessions(&req, int(claims.FacilityID), claimsAdapter)
+	// Cancel at the caller's own facility, where the instructor was checked,
+	// and name the caller in the audit history.
+	ctx := getQueryContext(r)
+	ctx.FacilityID = claims.FacilityID
+	ctx.UserID = claims.UserID
+	response, err := srv.store.BulkCancelSessions(&ctx, &req)
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
@@ -539,22 +546,6 @@ func (srv *server) handleBulkCancelSessions(w http.ResponseWriter, r *http.Reque
 	log.add("class_count", response.ClassCount)
 
 	return writeJsonResponse(w, http.StatusOK, response)
-}
-
-type BulkCancelClaimsAdapter struct {
-	*identity.Claims
-}
-
-func (c *BulkCancelClaimsAdapter) GetUserID() uint {
-	return c.UserID
-}
-
-func (c *BulkCancelClaimsAdapter) GetFacilityID() uint {
-	return c.FacilityID
-}
-
-func (c *BulkCancelClaimsAdapter) GetTimezone() string {
-	return c.TimeZone
 }
 
 func (srv *server) handleGetClassDeleteCheck(w http.ResponseWriter, r *http.Request, log sLog) error {
