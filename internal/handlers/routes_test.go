@@ -370,7 +370,6 @@ func TestRoutes(t *testing.T) {
 		{"cohort_attendance_flags", facAdmin, http.MethodGet, "/api/program-classes/1/attendance-flags", nil, http.StatusOK, false},
 		{"cohort_attendance_rate", facAdmin, http.MethodGet, "/api/program-classes/1/attendance-rate", nil, http.StatusInternalServerError, false},
 		{"cohort_attendance_rate_canvas", facAdmin, http.MethodGet, fmt.Sprintf("/api/program-classes/%d/attendance-rate", canvasClassID), nil, http.StatusOK, false},
-		{"cohort_missing_attendance", facAdmin, http.MethodGet, "/api/program-classes/1/missing-attendance", nil, http.StatusInternalServerError, false},
 		{"missing_attendance", facAdmin, http.MethodGet, "/api/program-classes/missing-attendance", nil, http.StatusOK, false},
 		{"cohort_outcomes", facAdmin, http.MethodGet, "/api/programs/1/classes/outcomes", nil, http.StatusInternalServerError, false},
 		{"instructor_classes", facAdmin, http.MethodGet, user("/api/instructors/%d/classes?start_date=2026-01-01&end_date=2026-01-31", w.instructor), nil, http.StatusOK, false},
@@ -593,7 +592,6 @@ func TestRouteAccess(t *testing.T) {
 		{http.MethodGet, "/api/programs/2/classes/outcomes", fmt.Sprintf("/api/programs/4/classes/outcomes?facility_id=%d", south), adminAtFacility, true},
 		{http.MethodGet, "/api/program-classes/1/attendance-flags", "/api/program-classes/3/attendance-flags", adminAtFacility, true},
 		{http.MethodGet, "/api/program-classes/missing-attendance", "", admin, true},
-		{http.MethodGet, "/api/program-classes/1/missing-attendance", "/api/program-classes/3/missing-attendance", adminAtFacility, true},
 		{http.MethodGet, "/api/program-classes/1/attendance-rate", "/api/program-classes/3/attendance-rate", adminAtFacility, true},
 		{http.MethodGet, "/api/program-classes/1/history", "/api/program-classes/3/history", adminAtFacility, true},
 		{http.MethodPatch, "/api/program-classes?id=1&id=2", "/api/program-classes?id=1&id=3", adminAtFacility, true},
@@ -790,6 +788,20 @@ func TestDeleteClassEnrollmentsRouteRemoved(t *testing.T) {
 	var count int64
 	require.NoError(t, srv.store.Model(&models.ProgramClassEnrollment{}).Where("id = ? AND cohort_id = ?", 2, 1).Count(&count).Error)
 	require.EqualValues(t, 1, count, "enrollment 2 in class 1 was deleted")
+}
+
+// The per-class missing-attendance route is gone. No screen called it, and it
+// always answered 500. The facility-wide count the dashboard reads stays.
+func TestClassMissingAttendanceRouteRemoved(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	facAdmin := w.claims(w.facAdmin)
+
+	resp := call(t, ts, client, facAdmin, http.MethodGet, "/api/program-classes/1/missing-attendance", nil)
+	require.Equal(t, http.StatusNotFound, resp.status, resp.body)
+
+	resp = call(t, ts, client, facAdmin, http.MethodGet, "/api/program-classes/missing-attendance", nil)
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
 }
 
 // sortArrays orders every JSON array by its elements' JSON, so a route whose
