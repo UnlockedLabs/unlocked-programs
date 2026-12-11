@@ -1,6 +1,7 @@
 package models
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -32,6 +33,12 @@ func TestCalculateCostMetrics(t *testing.T) {
 			d := date(end)
 			c.EndDate = &d
 		}
+		return c
+	}
+	// completed is class c marked Completed at noon on day, in the facility's
+	// time.
+	completed := func(c CostClass, day string) CostClass {
+		c.CompletedAt = timePtr(date(day).Add(18 * time.Hour))
 		return c
 	}
 	// enroll is user's enrollment in cohort from noon on from, closed with
@@ -199,6 +206,25 @@ func TestCalculateCostMetrics(t *testing.T) {
 				shares: []CostFacilityShare{{FacilityID: north, FacilityName: "North"}}},
 		},
 		{
+			// Completing a class leaves its end date as scheduled: its seats
+			// stop on the day it was completed. The class with no end date
+			// was completed on the 3rd; the one scheduled to end on the 4th
+			// was completed later, so it ends on the 4th.
+			name:  "completed_classes_stop_on_the_day_completed",
+			cost:  bulk(&north, "2026-03-01", "2026-03-10", 1000),
+			today: "2026-12-01",
+			classes: []CostClass{
+				completed(class(1, north, 10, "2026-03-01", "2026-03-10"), "2026-03-05"),
+				completed(class(2, north, 5, "2026-03-01", ""), "2026-03-03"),
+				completed(class(3, north, 2, "2026-03-01", "2026-03-04"), "2026-03-08"),
+			},
+			enrollments: []CostEnrollment{enroll(1, 1, EnrollmentCompleted, "2026-03-01", "2026-03-05")},
+			want: want{daysInPeriod: 10, daysMeasured: 10, measuredThrough: "2026-03-10",
+				used: 5, available: 10*5 + 5*3 + 2*4, utilization: percent(5.0 / 73 * 100),
+				costToDate: 1000, unused: ptr(932),
+				participants: 1, completions: 1, perParticipant: ptr(1000), perCompletion: ptr(1000)},
+		},
+		{
 			// A per-seat record pays for its seats every day, with a class
 			// running or not.
 			name:  "per_seat_with_no_class_running",
@@ -321,6 +347,9 @@ func TestSplitCents(t *testing.T) {
 		{"zero_weight_gets_nothing", 999, []int64{0, 1, 2}, []int64{0, 333, 666}},
 		{"no_weights", 1000, []int64{0, 0}, nil},
 		{"nothing_to_split", 0, []int64{1, 2}, []int64{0, 0}},
+		// total*weight is past the int64 range in both of these.
+		{"large_total", 10_000_000_000_000, []int64{1_000_000, 2_000_000}, []int64{3_333_333_333_333, 6_666_666_666_667}},
+		{"largest_total", math.MaxInt64, []int64{1, 1}, []int64{4_611_686_018_427_387_904, 4_611_686_018_427_387_903}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, splitCents(tt.total, tt.weights))

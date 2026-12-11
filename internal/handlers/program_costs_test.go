@@ -361,6 +361,16 @@ func TestProgramCostMetrics(t *testing.T) {
 		{FacilityID: w.south.ID, FacilityName: "South", SeatDaysUsed: 10, ShareCents: ptr(250)},
 	}, april.FacilityShares)
 
+	// North's class is completed on 5 May. Completing a class leaves its end
+	// date, so the class's history says when it stopped running.
+	require.NoError(t, srv.store.Exec(`UPDATE program_class_cohorts SET status = 'Completed' WHERE id = 1`).Error)
+	require.NoError(t, srv.store.Exec(`INSERT INTO program_classes_history (parent_ref_id, table_name, before_update, after_update, created_at)
+		VALUES (1, 'program_class_cohorts', '{"status":"Active"}', '{"status":"Completed"}', ?)`, time.Date(2026, 5, 5, 18, 0, 0, 0, time.UTC)).Error)
+	may := metrics(create(map[string]any{"facility_id": w.north.ID, "pricing_method": "bulk",
+		"start_date": "2026-05-01", "end_date": "2026-05-10", "total_amount_cents": 1000}))
+	require.Equal(t, int64(3*5), may.SeatDaysUsed)
+	require.Equal(t, int64(10*5), may.SeatDaysAvailable)
+
 	// Another program's record isn't found under this one.
 	resp := call(t, ts, client, dept, http.MethodPost, "/api/programs/2/costs", map[string]any{
 		"pricing_method": "bulk", "start_date": "2026-01-01", "total_amount_cents": 1})

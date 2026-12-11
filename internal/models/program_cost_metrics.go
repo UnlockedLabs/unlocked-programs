@@ -2,6 +2,7 @@ package models
 
 import (
 	"math"
+	"math/bits"
 	"sort"
 	"time"
 )
@@ -11,7 +12,9 @@ import (
 // day, so a class that ends partway through the period doesn't read as waste.
 
 // CostClass is a class a cost record pays for: its facility, its capacity and
-// the dates it runs. EndDate is nil for a class with no end date.
+// the dates it runs. EndDate is nil for a class with no end date. CompletedAt
+// is when the class was last marked Completed, nil if it isn't Completed:
+// completing a class doesn't change its end date.
 type CostClass struct {
 	ID           uint
 	FacilityID   uint
@@ -20,6 +23,23 @@ type CostClass struct {
 	Capacity     int64
 	StartDate    time.Time
 	EndDate      *time.Time
+	CompletedAt  *time.Time
+}
+
+// lastDay is the last day the class runs, nil while it has no end: its end
+// date, or the day it was completed in loc if that came first.
+func (c CostClass) lastDay(loc *time.Location) *time.Time {
+	var last *time.Time
+	if c.EndDate != nil {
+		d := DateOf(*c.EndDate)
+		last = &d
+	}
+	if c.CompletedAt != nil {
+		if d := DateIn(*c.CompletedAt, loc); last == nil || d.Before(*last) {
+			last = &d
+		}
+	}
+	return last
 }
 
 // CostEnrollment is an enrollment in one of those classes. EndedAt is nil
@@ -118,13 +138,9 @@ func CalculateCostMetrics(cost ProgramCost, today time.Time, classes []CostClass
 	}
 	byID := make(map[uint]classDays, len(classes))
 	capacity := make([]int64, p.measured)
+	locations := make(map[string]*time.Location)
 	for _, c := range classes {
-		var end *time.Time
-		if c.EndDate != nil {
-			d := DateOf(*c.EndDate)
-			end = &d
-		}
-		lo, hi := p.clip(DateOf(c.StartDate), end)
+		lo, hi := p.clip(DateOf(c.StartDate), c.lastDay(location(locations, c.Timezone)))
 		byID[c.ID] = classDays{class: c, lo: lo, hi: hi}
 		for d := lo; d <= hi; d++ {
 			capacity[d] += c.Capacity
@@ -134,7 +150,6 @@ func CalculateCostMetrics(cost ProgramCost, today time.Time, classes []CostClass
 	usedAt := make(map[uint]int64)
 	participants := make(map[uint]bool)
 	completed := make(map[uint]bool)
-	locations := make(map[string]*time.Location)
 	for _, e := range enrollments {
 		cd, ok := byID[e.CohortID]
 		if !ok {
@@ -286,7 +301,7 @@ func perCents(total int64, n int) *int64 {
 // splitCents splits total in proportion to weights, in whole cents that add up
 // to total: each part is rounded down, then the cents left over go one each to
 // the parts that lost the most in rounding. It is nil when the weights add up
-// to 0.
+// to 0. Neither total nor a weight is ever negative.
 func splitCents(total int64, weights []int64) []int64 {
 	var sum int64
 	for _, w := range weights {
@@ -299,7 +314,11 @@ func splitCents(total int64, weights []int64) []int64 {
 	remainders := make([]int64, len(weights))
 	left := total
 	for i, w := range weights {
-		parts[i], remainders[i] = total*w/sum, total*w%sum
+		// total*w can overflow an int64, so it is worked out in 128 bits. The
+		// quotient fits: w <= sum, so it is at most total.
+		hi, lo := bits.Mul64(uint64(total), uint64(w))
+		q, r := bits.Div64(hi, lo, uint64(sum))
+		parts[i], remainders[i] = int64(q), int64(r)
 		left -= parts[i]
 	}
 	order := make([]int, len(weights))
