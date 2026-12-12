@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0](https://github.com/UnlockedLabs/unlocked-programs/compare/v0.2.0...v0.3.0) (2026-12-12)
+
+
+### Features
+
+* **costs:** measure utilization, unused spend and cost per outcome for a cost record (EN-343) ([#25](https://github.com/UnlockedLabs/unlocked-programs/issues/25)) ([2c2517a](https://github.com/UnlockedLabs/unlocked-programs/commit/2c2517ac3c875375d736e2914e774be12118f280))
+* **costs:** save what a facility or the state pays for a program (EN-342) ([#20](https://github.com/UnlockedLabs/unlocked-programs/issues/20)) ([52dc83e](https://github.com/UnlockedLabs/unlocked-programs/commit/52dc83e352df383713a2e633f993a09b9ce822fd))
+* **permissions:** check user group permissions on every program route (EN-224) ([#19](https://github.com/UnlockedLabs/unlocked-programs/issues/19)) ([f2f072d](https://github.com/UnlockedLabs/unlocked-programs/commit/f2f072d47459b70e487c0320a8c969bd3d819ce2))
+
+
+### Bug Fixes
+
+* **costs:** give the cost routes a permission screen so the server starts (EN-342) ([#23](https://github.com/UnlockedLabs/unlocked-programs/issues/23)) ([3de654c](https://github.com/UnlockedLabs/unlocked-programs/commit/3de654c1b7bccaae279c5ac08feb89ca3ff79b83))
+* **enrollments:** end enrollments on the transfer date (EN-300) ([#22](https://github.com/UnlockedLabs/unlocked-programs/issues/22)) ([e77b20e](https://github.com/UnlockedLabs/unlocked-programs/commit/e77b20e604e0bf6c68087ca53e1b1c2ce52d053a))
+
 ## [0.2.0](https://github.com/UnlockedLabs/unlocked-programs/compare/v0.1.3...v0.2.0) (2026-11-13)
 
 
