@@ -12,7 +12,7 @@ import (
 
 // Cost records: what a facility, or the whole state, pays for a program over a
 // period (EN-342). Nothing else reads program_costs, so cost never appears in
-// a program's own answers, its exports or its reports.
+// a program's own answers, or in an export or report other than Program Costs.
 
 // newCostNotFoundDBError is a 404 when what doesn't exist, and a plain read
 // error for anything else (a dropped connection must not answer "not found").
@@ -130,6 +130,84 @@ func (db *DB) GetCostPrograms(facilityID *uint, programIDs []uint) ([]models.Cos
 		return nil, newGetRecordsDBError(err, "programs")
 	}
 	return programs, nil
+}
+
+// GetCostReportPrograms is the live programs the Program Costs export covers,
+// archived ones included, by name: programIDs, or every program when it's
+// empty, that have one of programTypes, or any type when it's empty.
+func (db *DB) GetCostReportPrograms(programIDs []uint, programTypes []models.ProgType) ([]models.CostReportProgram, error) {
+	q := db.Table("programs").
+		Select("id, name, funding_type, archived_at IS NOT NULL AS archived").
+		Where("deleted_at IS NULL")
+	if len(programIDs) > 0 {
+		q = q.Where("id IN ?", programIDs)
+	}
+	if len(programTypes) > 0 {
+		q = q.Where("id IN (?)", db.Table("program_types").Select("program_id").Where("program_type IN ?", programTypes))
+	}
+	var programs []models.CostReportProgram
+	if err := q.Order("name, id").Scan(&programs).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "programs")
+	}
+	if len(programs) == 0 {
+		return programs, nil
+	}
+	ids := make([]uint, 0, len(programs))
+	for _, p := range programs {
+		ids = append(ids, p.ID)
+	}
+	var types []models.ProgramType
+	// By name, as Programs Export lists them: Postgres would sort the enum in
+	// its declared order.
+	if err := db.Where("program_id IN ?", ids).Order("CAST(program_type AS TEXT)").Find(&types).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "program_types")
+	}
+	byProgram := make(map[uint][]models.ProgType)
+	for _, t := range types {
+		byProgram[t.ProgramID] = append(byProgram[t.ProgramID], t.ProgramType)
+	}
+	for i := range programs {
+		programs[i].ProgramTypes = byProgram[programs[i].ID]
+	}
+	return programs, nil
+}
+
+// GetCostReportOffers is the live facilities that offer programs programIDs
+// now, of facilityIDs, or of every facility when it's empty.
+func (db *DB) GetCostReportOffers(programIDs, facilityIDs []uint) ([]models.CostReportOffer, error) {
+	if len(programIDs) == 0 {
+		return nil, nil
+	}
+	q := db.Table("facilities_programs AS fp").
+		Select("fp.program_id, f.id AS facility_id, f.name AS facility_name").
+		Joins("JOIN facilities AS f ON f.id = fp.facility_id AND f.deleted_at IS NULL").
+		Where("fp.program_id IN ? AND fp.deleted_at IS NULL", programIDs)
+	if len(facilityIDs) > 0 {
+		q = q.Where("fp.facility_id IN ?", facilityIDs)
+	}
+	var offers []models.CostReportOffer
+	if err := q.Order("fp.program_id, f.name, f.id").Scan(&offers).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "facilities_programs")
+	}
+	return offers, nil
+}
+
+// GetCostReportRecords is every live cost record of programs programIDs: the
+// statewide ones, which cover every facility, and those of facilityIDs, or of
+// every facility when it's empty.
+func (db *DB) GetCostReportRecords(programIDs, facilityIDs []uint) ([]models.ProgramCostView, error) {
+	if len(programIDs) == 0 {
+		return []models.ProgramCostView{}, nil
+	}
+	q := db.Where("program_id IN ?", programIDs)
+	if len(facilityIDs) > 0 {
+		q = q.Where("(facility_id IS NULL OR facility_id IN ?)", facilityIDs)
+	}
+	var costs []models.ProgramCost
+	if err := q.Order("program_id, start_date, id").Find(&costs).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "program costs")
+	}
+	return db.programCostViews(costs)
 }
 
 // FacilityOffersProgram reports whether facilityID offers programID now.

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	"github.com/stretchr/testify/require"
+	"github.com/xuri/excelize/v2"
 	"gorm.io/gorm"
 )
 
@@ -785,4 +787,165 @@ func TestProgramCostPermission(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The Program Costs export has every record of every period: a statewide
+// record as each facility's share, as the views show it, and the programs a
+// facility offers with no record listed apart. Old Program is archived, so it
+// isn't missing one.
+func TestProgramCostsExport(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	dept := w.claims(w.deptAdmin)
+	chicago, err := time.LoadLocation("America/Chicago")
+	require.NoError(t, err)
+	asOf := models.DateIn(time.Now(), chicago).Format(models.CostDateFormat)
+
+	for _, c := range []struct {
+		program uint
+		body    map[string]any
+	}{
+		// North used 30 of its 180 seat-days and South 10.
+		{1, map[string]any{"pricing_method": "bulk", "start_date": "2026-04-01", "end_date": "2026-04-10", "total_amount_cents": 1000}},
+		{2, map[string]any{"facility_id": w.north.ID, "pricing_method": "per_seat",
+			"start_date": "2099-01-01", "end_date": "2099-12-31", "seats_purchased": 10, "price_per_seat_cents": 1000}},
+	} {
+		resp := call(t, ts, client, dept, http.MethodPost, fmt.Sprintf("/api/programs/%d/costs", c.program), c.body)
+		require.Equal(t, http.StatusCreated, resp.status, resp.body)
+	}
+	export := func(c *identity.Claims, body map[string]any) routeResponse {
+		t.Helper()
+		body["type"], body["start_date"], body["end_date"] = "program_costs", "2000-01-01T00:00:00Z", "2026-12-31T23:59:59Z"
+		if body["format"] == nil {
+			body["format"] = "csv"
+		}
+		return call(t, ts, client, c, http.MethodPost, "/api/reports/generate", body)
+	}
+	csvRows := func(resp routeResponse) [][]string {
+		t.Helper()
+		require.Equal(t, http.StatusOK, resp.status, resp.body)
+		r := csv.NewReader(strings.NewReader(resp.body))
+		r.FieldsPerRecord = -1
+		rows, err := r.ReadAll()
+		require.NoError(t, err)
+		return rows
+	}
+
+	rows := csvRows(export(dept, map[string]any{}))
+	require.Equal(t, []string{"Program Name", "Program Type", "Funding Type", "Facility", "Pricing Method", "Period Start", "Period End",
+		"Total Cost", "Cost to Date", "Avg Utilization (Period)", "Unused Spend", "Participants Served", "Completions",
+		"Cost per Participant Served", "Cost per Completion", "As Of"}, rows[0])
+	require.Equal(t, [][]string{
+		{"Adult Literacy", "Educational", "Federal Grants", "North (statewide share)", "Bulk", "2026-04-01", "2026-04-10",
+			"$8", "$8", "22%", "$6", "3", "0", "$3", "", asOf},
+		{"Adult Literacy", "Educational", "Federal Grants", "South (statewide share)", "Bulk", "2026-04-01", "2026-04-10",
+			"$3", "$3", "22%", "$2", "1", "0", "$3", "", asOf},
+		{"Welding", "Vocational", "State Grants", "North", "Per seat", "2099-01-01", "2099-12-31",
+			"$100", "$0", "", "", "0", "0", "", "", asOf},
+	}, rows[1:4])
+	require.Equal(t, [][]string{
+		{"Programs without a cost record"},
+		{"Program Name", "Program Type", "Funding Type", "Facility", "Note"},
+		{"South Only", "Life Skills", "Other", "South", "No cost record"},
+	}, rows[4:7])
+	require.Equal(t, []string{"Notes"}, rows[7])
+	require.Len(t, rows, 8+len(programCostNotes))
+
+	// Columns come in the export's order, whatever order they're asked for in.
+	rows = csvRows(export(dept, map[string]any{"columns": []string{"total_cost", "program_name", "facility"}}))
+	require.Equal(t, [][]string{
+		{"Program Name", "Facility", "Total Cost"},
+		{"Adult Literacy", "North (statewide share)", "$8"},
+		{"Adult Literacy", "South (statewide share)", "$3"},
+		{"Welding", "North", "$100"},
+	}, rows[:4])
+
+	// At South: its share, and its program without a record.
+	rows = csvRows(export(dept, map[string]any{"facility_ids": []uint{w.south.ID}, "columns": []string{"program_name", "facility", "total_cost"}}))
+	require.Equal(t, [][]string{
+		{"Program Name", "Facility", "Total Cost"},
+		{"Adult Literacy", "South (statewide share)", "$3"},
+	}, rows[:2])
+	require.Equal(t, []string{"South Only", "Life Skills", "Other", "South", "No cost record"}, rows[4])
+
+	// Filtered by program type: Welding is Vocational.
+	rows = csvRows(export(dept, map[string]any{"program_types": []string{"Vocational"}, "columns": []string{"program_name"}}))
+	require.Equal(t, [][]string{{"Program Name"}, {"Welding"}, {"Notes"}}, rows[:3])
+
+	resp := export(dept, map[string]any{"columns": []string{"program_name", "nope"}})
+	require.Equal(t, http.StatusBadRequest, resp.status, resp.body)
+	require.Equal(t, `unknown column "nope"`, message(t, resp))
+
+	// Excel stores the money and percentages as numbers, formatted to read
+	// like the CSV.
+	resp = export(dept, map[string]any{"format": "excel"})
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+	f, err := excelize.OpenReader(strings.NewReader(resp.body))
+	require.NoError(t, err)
+	shown, err := f.GetCellValue("Program Costs", "H2")
+	require.NoError(t, err)
+	require.Equal(t, "$8", shown)
+	raw, err := f.GetCellValue("Program Costs", "H2", excelize.Options{RawCellValue: true})
+	require.NoError(t, err)
+	require.Equal(t, "7.5", raw)
+	shown, err = f.GetCellValue("Program Costs", "J2")
+	require.NoError(t, err)
+	require.Equal(t, "22%", shown)
+	blank, err := f.GetCellValue("Program Costs", "J4")
+	require.NoError(t, err)
+	require.Empty(t, blank, "Welding's utilization can't be measured yet")
+	gap, err := f.GetCellValue("Program Costs", "A6")
+	require.NoError(t, err)
+	require.Equal(t, "Programs without a cost record", gap)
+
+	// The PDF template gets every column and the ones to show.
+	reports := &fakeReports{}
+	srv.reports = reports
+	resp = export(dept, map[string]any{"format": "pdf", "columns": []string{"program_name", "total_cost"}})
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+	require.Equal(t, "program_costs_report", reports.template)
+	require.Equal(t, "Program Costs", reports.report.Title)
+	require.Equal(t, map[string]string{"Columns": "|program_name|total_cost|", "Notes": strings.Join(programCostNotes, "\n\n")}, reports.report.Params)
+	require.Len(t, reports.report.Rows, 3)
+	require.Len(t, reports.report.Rows[0], len(programCostColumns))
+	require.Equal(t, [][]string{{"South Only", "Life Skills", "Other", "South", "No cost record"}}, reports.report.SubRows)
+	require.Equal(t, []reportFilter{
+		{Label: "Facilities", Value: "All"},
+		{Label: "Programs", Value: "All"},
+		{Label: "Program Types", Value: "All"},
+	}, reports.report.Filters)
+}
+
+// Only admins who see every facility, with the Program Costs screen, may
+// export costs, as with the cost routes. Programs alone isn't enough.
+func TestProgramCostsExportAccess(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	body := map[string]any{"type": "program_costs", "format": "csv", "start_date": "2000-01-01T00:00:00Z", "end_date": "2026-12-31T23:59:59Z"}
+
+	for _, u := range []*models.User{w.facAdmin, w.instructor, w.southAdmin} {
+		resp := call(t, ts, client, w.claims(u), http.MethodPost, "/api/reports/generate", body)
+		require.Equal(t, http.StatusForbidden, resp.status, "%s: %s", u.Username, resp.body)
+		require.Equal(t, "program costs exports require DepartmentAdmin or SystemAdmin role", message(t, resp))
+	}
+
+	dept := w.claims(w.deptAdmin)
+	dept.EnforcedScreens = []permissions.Screen{permissions.Programs, permissions.Costs}
+	dept.Permissions = map[permissions.Screen]permissions.Grant{permissions.Programs: {Add: true, Edit: true, Delete: true}}
+	resp := call(t, ts, client, dept, http.MethodPost, "/api/reports/generate", body)
+	require.Equal(t, http.StatusForbidden, resp.status, resp.body)
+	require.Contains(t, resp.body, `"screen":"program_costs"`)
+
+	dept.Permissions = map[permissions.Screen]permissions.Grant{permissions.Costs: {}}
+	resp = call(t, ts, client, dept, http.MethodPost, "/api/reports/generate", body)
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+}
+
+// Excel gets the whole percentage the CSV and PDF show, even one a hair under
+// a half, which Excel would otherwise round up: 23 of 40 seat-days.
+func TestProgramCostPercentCell(t *testing.T) {
+	p := float64(23) / float64(40) * 100
+	require.Less(t, p, 57.5)
+	require.Equal(t, costCell{kind: costPercent, text: "57%", value: 0.57}, percentCell(&p))
+	require.Equal(t, costCell{kind: costPercent}, percentCell(nil))
 }

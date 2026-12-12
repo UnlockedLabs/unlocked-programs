@@ -12,6 +12,7 @@ const (
 	FacilityComparisonReport ReportType = "facility_comparison"
 	ClassRosterReport        ReportType = "class_roster"
 	ResidentProfileReport    ReportType = "resident_profile"
+	ProgramCostsReport       ReportType = "program_costs"
 )
 
 type ReportFormat string
@@ -23,7 +24,7 @@ const (
 )
 
 type ReportGenerateRequest struct {
-	Type      ReportType   `json:"type" validate:"required,oneof=attendance program_outcomes facility_comparison class_roster resident_profile"`
+	Type      ReportType   `json:"type" validate:"required,oneof=attendance program_outcomes facility_comparison class_roster resident_profile program_costs"`
 	Format    ReportFormat `json:"format" validate:"required,oneof=csv pdf excel"`
 	StartDate time.Time    `json:"start_date" validate:"required"`
 	EndDate   time.Time    `json:"end_date" validate:"required,gtefield=StartDate"`
@@ -44,6 +45,10 @@ type ReportGenerateRequest struct {
 	IncludeIncompleteReason bool     `json:"include_incomplete_reason"`
 	IncludeAttendanceRate   bool     `json:"include_attendance_rate"`
 	IncludeEnrollmentDates  bool     `json:"include_enrollment_dates"`
+
+	// Columns are the Program Costs export's columns to include, by key; all
+	// of them when it's empty.
+	Columns []string `json:"columns"`
 }
 
 type AttendanceReportRow struct {

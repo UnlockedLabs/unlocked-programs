@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/UnlockedLabs/unlocked-contracts/identity"
+	"github.com/UnlockedLabs/unlocked-contracts/permissions"
+	"github.com/UnlockedLabs/unlocked-programs/internal/database"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	"github.com/sirupsen/logrus"
 	"github.com/xuri/excelize/v2"
@@ -66,6 +68,18 @@ func (srv *server) handleGenerateReport(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
+	if req.Type == models.ProgramCostsReport {
+		if !costAdmin(r, claims) {
+			return newForbiddenServiceError(errors.New("role insufficient"),
+				"program costs exports require DepartmentAdmin or SystemAdmin role")
+		}
+		// The cost routes check the Program Costs screen too.
+		if !claims.Can(permissions.Costs, permissions.View) {
+			writePermissionDenied(w, permissionDenied{Screen: permissions.Costs, Action: permissions.View})
+			return nil
+		}
+	}
+
 	if req.Type == models.ClassRosterReport && req.CohortID == nil {
 		return newBadRequestServiceError(errors.New("missing cohort_id"),
 			"cohort_id is required for class roster reports")
@@ -87,6 +101,8 @@ func (srv *server) handleGenerateReport(w http.ResponseWriter, r *http.Request, 
 		return srv.handleClassRosterReport(w, r, &req, claims)
 	case models.ResidentProfileReport:
 		return srv.handleResidentProfileReport(w, r, &req, claims)
+	case models.ProgramCostsReport:
+		return srv.handleProgramCostsReport(w, r, &req, claims)
 	default:
 		return newBadRequestServiceError(errors.New("invalid report type"),
 			"invalid report type specified")
@@ -262,6 +278,87 @@ func (srv *server) handleResidentProfileReport(w http.ResponseWriter, r *http.Re
 	return nil
 }
 
+// handleProgramCostsReport exports every cost record of the programs asked
+// for, from every period, with its figures as of the caller's today: the
+// figures the cost views show.
+func (srv *server) handleProgramCostsReport(w http.ResponseWriter, r *http.Request, req *models.ReportGenerateRequest, claims *identity.Claims) error {
+	startTime := time.Now()
+
+	columns, err := programCostColumnsFor(req.Columns)
+	if err != nil {
+		return newBadRequestServiceError(err, err.Error())
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+
+	facilities := costReportFacilities(req)
+	report, err := programCostReport(database.NewDB(srv.store.WithContext(ctx)), req, facilities, costToday(r))
+	if err != nil {
+		srv.logReportFailure(claims.UserID, "program_costs", req, startTime, 0)
+		return err
+	}
+
+	data := ProgramCostsReportData{Report: report, Columns: columns}
+
+	facilityName := ""
+	if req.FacilityID != nil {
+		if facility, err := srv.store.GetFacilityByID(int(*req.FacilityID)); err == nil && facility != nil {
+			facilityName = facility.Name
+		}
+	}
+
+	if err := srv.exportReport(w, data, req.Format, req, facilityName, ""); err != nil {
+		srv.logReportFailure(claims.UserID, "program_costs", req, startTime, data.Len())
+		return err
+	}
+
+	srv.logReportSuccess(claims.UserID, "program_costs", req, startTime, data.Len(), claims.FacilityID, len(facilities))
+	return nil
+}
+
+// costReportFacilities is the facilities req limits the Program Costs export
+// to, none for every facility.
+func costReportFacilities(req *models.ReportGenerateRequest) []uint {
+	if len(req.FacilityIDs) > 0 {
+		return req.FacilityIDs
+	}
+	if req.FacilityID != nil {
+		return []uint{*req.FacilityID}
+	}
+	return nil
+}
+
+// programCostReport is the Program Costs export of the programs req asks for,
+// at facilities (all of them when it's empty), as of today.
+func programCostReport(store *database.DB, req *models.ReportGenerateRequest, facilities []uint, today time.Time) (models.ProgramCostReport, error) {
+	programIDs := req.ProgramIDs
+	if len(programIDs) == 0 && req.ProgramID != nil {
+		programIDs = []uint{*req.ProgramID}
+	}
+	programs, err := store.GetCostReportPrograms(programIDs, req.ProgramTypes)
+	if err != nil {
+		return models.ProgramCostReport{}, newDatabaseServiceError(err)
+	}
+	ids := make([]uint, 0, len(programs))
+	for _, p := range programs {
+		ids = append(ids, p.ID)
+	}
+	offers, err := store.GetCostReportOffers(ids, facilities)
+	if err != nil {
+		return models.ProgramCostReport{}, newDatabaseServiceError(err)
+	}
+	costs, err := store.GetCostReportRecords(ids, facilities)
+	if err != nil {
+		return models.ProgramCostReport{}, newDatabaseServiceError(err)
+	}
+	usage, err := costUsage(store, costs)
+	if err != nil {
+		return models.ProgramCostReport{}, err
+	}
+	return models.BuildProgramCostReport(programs, offers, costs, facilities, today, usage), nil
+}
+
 func (srv *server) exportReport(w http.ResponseWriter, report reportExporter, format models.ReportFormat, req *models.ReportGenerateRequest, facilityName, residentName string) error {
 	switch format {
 	case models.FormatCSV:
@@ -325,6 +422,8 @@ func (srv *server) exportReport(w http.ResponseWriter, report reportExporter, fo
 			templateName = "class_roster_report"
 		case models.ResidentProfileReport:
 			templateName = "resident_profile_report"
+		case models.ProgramCostsReport:
+			templateName = "program_costs_report"
 		default:
 			return newBadRequestServiceError(errors.New("unsupported report type"), "unsupported report type for PDF generation")
 		}
@@ -381,37 +480,12 @@ func (srv *server) buildFilterSummary(req *models.ReportGenerateRequest, facilit
 		req.EndDate.Format("January 2, 2006"))
 
 	if req.Type == models.ProgramOutcomesReport {
-		facilityValue := "All"
-		if facilityName != "" {
-			facilityValue = facilityName
-		} else if len(req.FacilityIDs) > 0 {
-			names, err := srv.store.GetFacilityNamesByIDs(req.FacilityIDs)
-			if err != nil {
-				logrus.WithError(err).Warn("failed to resolve facility names for report filter summary")
-			}
-			facilityValue = summarizeFilterValues(false, names)
-		}
+		return append(srv.programScopeFilters(req, facilityName), reportFilter{Label: "Date Range", Value: dateRange})
+	}
 
-		programValue := "All"
-		if len(req.ProgramIDs) > 0 {
-			names, err := srv.store.GetProgramNamesByIDs(req.ProgramIDs)
-			if err != nil {
-				logrus.WithError(err).Warn("failed to resolve program names for report filter summary")
-			}
-			programValue = summarizeFilterValues(false, names)
-		}
-
-		typeNames := make([]string, 0, len(req.ProgramTypes))
-		for _, pt := range req.ProgramTypes {
-			typeNames = append(typeNames, pt.HumanReadable())
-		}
-
-		return []reportFilter{
-			{Label: "Facilities", Value: facilityValue},
-			{Label: "Programs", Value: programValue},
-			{Label: "Program Types", Value: summarizeFilterValues(len(req.ProgramTypes) == 0, typeNames)},
-			{Label: "Date Range", Value: dateRange},
-		}
+	// Program Costs has no date range: each row is its record's period.
+	if req.Type == models.ProgramCostsReport {
+		return srv.programScopeFilters(req, facilityName)
 	}
 
 	if req.Type == models.AttendanceReport {
@@ -497,6 +571,41 @@ func (srv *server) buildFilterSummary(req *models.ReportGenerateRequest, facilit
 	return filters
 }
 
+// programScopeFilters are the facilities, programs and program types a
+// program export covers.
+func (srv *server) programScopeFilters(req *models.ReportGenerateRequest, facilityName string) []reportFilter {
+	facilityValue := "All"
+	if facilityName != "" {
+		facilityValue = facilityName
+	} else if len(req.FacilityIDs) > 0 {
+		names, err := srv.store.GetFacilityNamesByIDs(req.FacilityIDs)
+		if err != nil {
+			logrus.WithError(err).Warn("failed to resolve facility names for report filter summary")
+		}
+		facilityValue = summarizeFilterValues(false, names)
+	}
+
+	programValue := "All"
+	if len(req.ProgramIDs) > 0 {
+		names, err := srv.store.GetProgramNamesByIDs(req.ProgramIDs)
+		if err != nil {
+			logrus.WithError(err).Warn("failed to resolve program names for report filter summary")
+		}
+		programValue = summarizeFilterValues(false, names)
+	}
+
+	typeNames := make([]string, 0, len(req.ProgramTypes))
+	for _, pt := range req.ProgramTypes {
+		typeNames = append(typeNames, pt.HumanReadable())
+	}
+
+	return []reportFilter{
+		{Label: "Facilities", Value: facilityValue},
+		{Label: "Programs", Value: programValue},
+		{Label: "Program Types", Value: summarizeFilterValues(len(req.ProgramTypes) == 0, typeNames)},
+	}
+}
+
 func singleBreakdownScope(req *models.ReportGenerateRequest) (programID, facilityID uint, ok bool) {
 	switch {
 	case req.ProgramID != nil:
@@ -520,7 +629,7 @@ func singleBreakdownScope(req *models.ReportGenerateRequest) (programID, facilit
 func isValidReportType(rt models.ReportType) bool {
 	switch rt {
 	case models.AttendanceReport, models.ProgramOutcomesReport, models.FacilityComparisonReport,
-		models.ClassRosterReport, models.ResidentProfileReport:
+		models.ClassRosterReport, models.ResidentProfileReport, models.ProgramCostsReport:
 		return true
 	default:
 		return false
