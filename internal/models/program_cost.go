@@ -45,6 +45,12 @@ func (c ProgramCost) TotalCents() int64 {
 	return 0
 }
 
+// Covers reports whether day is a day of the record's period.
+func (c ProgramCost) Covers(day time.Time) bool {
+	day = DateOf(day)
+	return !day.Before(DateOf(c.StartDate)) && !day.After(DateOf(c.EndDate))
+}
+
 // DefaultCostEndDate is the end of a cost record that names only its start:
 // the day before the same date a year later, so the record covers 12 months.
 // A record starting 2026-01-01 ends 2026-12-31, and one starting 2028-02-29

@@ -29,7 +29,7 @@ func (db *DB) GetProgramCost(programID, costID uint) (*models.ProgramCostView, e
 	if err := db.Where("program_id = ?", programID).First(&cost, costID).Error; err != nil {
 		return nil, newCostNotFoundDBError(err, "program cost")
 	}
-	views, err := db.programCostViews(programID, []models.ProgramCost{cost})
+	views, err := db.programCostViews([]models.ProgramCost{cost})
 	if err != nil {
 		return nil, err
 	}
@@ -54,11 +54,82 @@ func (db *DB) ListProgramCosts(programID uint, facilityID *uint, page, perPage i
 	if err := q.Order("start_date DESC, id DESC").Offset((page - 1) * perPage).Limit(perPage).Find(&costs).Error; err != nil {
 		return nil, 0, newGetRecordsDBError(err, "program costs")
 	}
-	views, err := db.programCostViews(programID, costs)
+	views, err := db.programCostViews(costs)
 	if err != nil {
 		return nil, 0, err
 	}
 	return views, total, nil
+}
+
+// GetProgramCostRecords is every live cost record of program programID. With
+// a facilityID, it's that facility's records and the statewide ones, which
+// cover every facility.
+func (db *DB) GetProgramCostRecords(programID uint, facilityID *uint) ([]models.ProgramCostView, error) {
+	if _, err := db.programFundingType(programID); err != nil {
+		return nil, err
+	}
+	q := db.Where("program_id = ?", programID)
+	if facilityID != nil {
+		q = q.Where("(facility_id IS NULL OR facility_id = ?)", *facilityID)
+	}
+	var costs []models.ProgramCost
+	if err := q.Order("start_date, id").Find(&costs).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "program costs")
+	}
+	return db.programCostViews(costs)
+}
+
+// GetProgramCostFacilities is the facilities that offer program programID
+// now.
+func (db *DB) GetProgramCostFacilities(programID uint) ([]models.CostFacility, error) {
+	var facilities []models.CostFacility
+	if err := db.Table("facilities_programs AS fp").
+		Select("f.id, f.name").
+		Joins("JOIN facilities AS f ON f.id = fp.facility_id AND f.deleted_at IS NULL").
+		Where("fp.program_id = ? AND fp.deleted_at IS NULL", programID).
+		Order("f.name, f.id").Scan(&facilities).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "facilities_programs")
+	}
+	return facilities, nil
+}
+
+// GetCostComparisonRecords is every live cost record of a live program. With a
+// facilityID, it's that facility's records and the statewide ones.
+func (db *DB) GetCostComparisonRecords(facilityID *uint) ([]models.ProgramCostView, error) {
+	q := db.Where("program_id IN (?)", db.Table("programs").Select("id").Where("deleted_at IS NULL"))
+	if facilityID != nil {
+		q = q.Where("(facility_id IS NULL OR facility_id = ?)", *facilityID)
+	}
+	var costs []models.ProgramCost
+	if err := q.Order("program_id, start_date, id").Find(&costs).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "program costs")
+	}
+	return db.programCostViews(costs)
+}
+
+// GetCostPrograms is the live programs offered at facilityID (at any facility
+// when it's nil) and the programs programIDs, by name, each saying whether
+// it's offered there and whether it's archived.
+func (db *DB) GetCostPrograms(facilityID *uint, programIDs []uint) ([]models.CostProgram, error) {
+	offered := db.Table("facilities_programs AS fp").Select("fp.program_id").
+		Joins("JOIN facilities AS f ON f.id = fp.facility_id AND f.deleted_at IS NULL").
+		Where("fp.deleted_at IS NULL")
+	if facilityID != nil {
+		offered = offered.Where("fp.facility_id = ?", *facilityID)
+	}
+	q := db.Table("programs").
+		Select("id AS program_id, name AS program_name, funding_type, id IN (?) AS offered, archived_at IS NOT NULL AS archived", offered).
+		Where("deleted_at IS NULL")
+	if len(programIDs) > 0 {
+		q = q.Where("(id IN (?) OR id IN ?)", offered, programIDs)
+	} else {
+		q = q.Where("id IN (?)", offered)
+	}
+	var programs []models.CostProgram
+	if err := q.Order("name, id").Scan(&programs).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "programs")
+	}
+	return programs, nil
 }
 
 // FacilityOffersProgram reports whether facilityID offers programID now.
@@ -134,19 +205,25 @@ func (db *DB) UpdateProgramCost(programID, costID uint, edit func(*models.Progra
 	return &cost, conflicts, nil
 }
 
-// GetProgramCostUsage is what cost's metrics are measured from: the classes it
-// pays for, which are its program's classes at its facility (at every
-// facility for a statewide record) other than cancelled ones, and their
-// enrollments. Completing a class leaves its end date as scheduled, so a
-// Completed class's completion time comes from its history.
-func (db *DB) GetProgramCostUsage(cost *models.ProgramCost) ([]models.CostClass, []models.CostEnrollment, error) {
-	q := db.Table("program_class_cohorts AS c").
-		Select("c.id, c.facility_id, f.name AS facility_name, f.timezone, c.capacity, c.start_dt AS start_date, c.end_dt AS end_date").
-		Joins("JOIN facilities AS f ON f.id = c.facility_id").
-		Where("c.program_id = ? AND c.deleted_at IS NULL AND c.status <> ?", cost.ProgramID, models.Cancelled)
-	if cost.FacilityID != nil {
-		q = q.Where("c.facility_id = ?", *cost.FacilityID)
+// GetCostUsage is what cost metrics are measured from: the classes of programs
+// programIDs other than cancelled ones, at facilityID or at every facility
+// when it's nil, and their enrollments open at some time from from to to.
+// Completing a class leaves its end date as scheduled, so a Completed class's
+// completion time comes from its history.
+func (db *DB) GetCostUsage(programIDs []uint, facilityID *uint, from, to time.Time) ([]models.CostClass, []models.CostEnrollment, error) {
+	if len(programIDs) == 0 {
+		return nil, nil, nil
 	}
+	of := func(q *gorm.DB) *gorm.DB {
+		q = q.Where("c.program_id IN ? AND c.deleted_at IS NULL AND c.status <> ?", programIDs, models.Cancelled)
+		if facilityID != nil {
+			q = q.Where("c.facility_id = ?", *facilityID)
+		}
+		return q
+	}
+	q := of(db.Table("program_class_cohorts AS c").
+		Select("c.id, c.program_id, c.facility_id, f.name AS facility_name, f.timezone, c.capacity, c.start_dt AS start_date, c.end_dt AS end_date").
+		Joins("JOIN facilities AS f ON f.id = c.facility_id"))
 	var classes []models.CostClass
 	if err := q.Order("c.id").Scan(&classes).Error; err != nil {
 		return nil, nil, newGetRecordsDBError(err, "program classes")
@@ -154,10 +231,7 @@ func (db *DB) GetProgramCostUsage(cost *models.ProgramCost) ([]models.CostClass,
 	if len(classes) == 0 {
 		return classes, nil, nil
 	}
-	ids := make([]uint, 0, len(classes))
-	for _, c := range classes {
-		ids = append(ids, c.ID)
-	}
+	ids := of(db.Table("program_class_cohorts AS c").Select("c.id"))
 
 	// Each change of a Completed class to Completed, oldest first, so the last
 	// one is when it was completed.
@@ -168,7 +242,7 @@ func (db *DB) GetProgramCostUsage(cost *models.ProgramCost) ([]models.CostClass,
 	if err := db.Table("program_classes_history AS h").
 		Select("h.parent_ref_id, h.created_at").
 		Joins("JOIN program_class_cohorts AS c ON c.id = h.parent_ref_id").
-		Where("h.table_name = ? AND h.parent_ref_id IN ? AND c.status = ?", models.TableNameCohort, ids, models.Completed).
+		Where("h.table_name = ? AND h.parent_ref_id IN (?) AND c.status = ?", models.TableNameCohort, ids, models.Completed).
 		Where("h.after_update->>'status' = ? AND h.before_update->>'status' IS DISTINCT FROM ?", models.Completed, models.Completed).
 		Order("h.created_at, h.id").Scan(&completions).Error; err != nil {
 		return nil, nil, newGetRecordsDBError(err, "program class history")
@@ -186,7 +260,8 @@ func (db *DB) GetProgramCostUsage(cost *models.ProgramCost) ([]models.CostClass,
 	var enrollments []models.CostEnrollment
 	if err := db.Table("program_class_enrollments").
 		Select("user_id, cohort_id, enrollment_status AS status, enrolled_at, enrollment_ended_at AS ended_at").
-		Where("cohort_id IN ? AND deleted_at IS NULL", ids).
+		Where("cohort_id IN (?) AND deleted_at IS NULL", ids).
+		Where("(enrollment_ended_at IS NULL OR enrollment_ended_at >= ?) AND (enrolled_at IS NULL OR enrolled_at < ?)", from, to).
 		Order("id").Scan(&enrollments).Error; err != nil {
 		return nil, nil, newGetRecordsDBError(err, "program class enrollments")
 	}
@@ -251,16 +326,23 @@ func (db *DB) programFundingType(programID uint) (models.FundingType, error) {
 }
 
 // programCostViews adds each record's facility name, its program's funding
-// type and its total.
-func (db *DB) programCostViews(programID uint, costs []models.ProgramCost) ([]models.ProgramCostView, error) {
-	fundingType, err := db.programFundingType(programID)
-	if err != nil {
-		return nil, err
-	}
-	var facilityIDs []uint
+// type and its total. A record whose program is gone is a not-found error.
+func (db *DB) programCostViews(costs []models.ProgramCost) ([]models.ProgramCostView, error) {
+	var programIDs, facilityIDs []uint
 	for _, c := range costs {
+		programIDs = append(programIDs, c.ProgramID)
 		if c.FacilityID != nil {
 			facilityIDs = append(facilityIDs, *c.FacilityID)
+		}
+	}
+	fundingTypes := map[uint]models.FundingType{}
+	if len(programIDs) > 0 {
+		var programs []models.Program
+		if err := db.Select("id", "funding_type").Where("id IN ?", programIDs).Find(&programs).Error; err != nil {
+			return nil, newGetRecordsDBError(err, "programs")
+		}
+		for _, p := range programs {
+			fundingTypes[p.ID] = p.FundingType
 		}
 	}
 	names := map[uint]string{}
@@ -275,6 +357,10 @@ func (db *DB) programCostViews(programID uint, costs []models.ProgramCost) ([]mo
 	}
 	views := make([]models.ProgramCostView, 0, len(costs))
 	for _, c := range costs {
+		fundingType, ok := fundingTypes[c.ProgramID]
+		if !ok {
+			return nil, newCostNotFoundDBError(gorm.ErrRecordNotFound, "program")
+		}
 		c.StartDate, c.EndDate = c.StartDate.UTC(), c.EndDate.UTC()
 		view := models.ProgramCostView{ProgramCost: c, FundingType: fundingType, TotalCents: c.TotalCents()}
 		if c.FacilityID != nil {

@@ -325,17 +325,19 @@ func TestProgramCostMetrics(t *testing.T) {
 	}
 	ptr := func(n int64) *int64 { return &n }
 
-	// January at North: 4 residents from the 5th through the 31st.
+	// January at North: 4 residents from the 5th through the 31st. The class
+	// starts on the 5th, so the 10 seats are available on 27 days.
 	jan := metrics(create(map[string]any{"facility_id": w.north.ID, "pricing_method": "per_seat",
 		"start_date": "2026-01-01", "end_date": "2026-01-31", "seats_purchased": 10, "price_per_seat_cents": 1000}))
 	require.Equal(t, 31, jan.DaysInPeriod)
 	require.Equal(t, 31, jan.DaysMeasured)
 	require.Equal(t, costDate(t, "2026-01-31"), *jan.MeasuredThrough)
+	require.Equal(t, 27, jan.ClassDays)
 	require.Equal(t, int64(4*27), jan.SeatDaysUsed)
-	require.Equal(t, int64(10*31), jan.SeatDaysAvailable)
-	require.InDelta(t, 108.0/310*100, *jan.AverageUtilization, 1e-9)
+	require.Equal(t, int64(10*27), jan.SeatDaysAvailable)
+	require.InDelta(t, 40, *jan.AverageUtilization, 1e-9)
 	require.Equal(t, int64(10000), jan.CostToDateCents)
-	require.Equal(t, ptr(6516), jan.UnusedSpendCents) // 10000 x 202/310
+	require.Equal(t, ptr(6000), jan.UnusedSpendCents)
 	require.Equal(t, 4, jan.Participants)
 	require.Equal(t, ptr(2500), jan.CostPerParticipantCents)
 	require.Zero(t, jan.Completions)
@@ -356,9 +358,12 @@ func TestProgramCostMetrics(t *testing.T) {
 	require.Equal(t, int64(40), april.SeatDaysUsed)
 	require.Equal(t, int64(10*10+8*10), april.SeatDaysAvailable)
 	require.Equal(t, 4, april.Participants)
+	require.Equal(t, ptr(778), april.UnusedSpendCents) // 1000 x 140/180
 	require.Equal(t, []models.CostFacilityShare{
-		{FacilityID: w.north.ID, FacilityName: "North", SeatDaysUsed: 30, ShareCents: ptr(750)},
-		{FacilityID: w.south.ID, FacilityName: "South", SeatDaysUsed: 10, ShareCents: ptr(250)},
+		{FacilityID: w.north.ID, FacilityName: "North", SeatDaysUsed: 30, Participants: 3,
+			ShareCents: ptr(750), CostToDateShareCents: ptr(750), UnusedSpendShareCents: ptr(584)},
+		{FacilityID: w.south.ID, FacilityName: "South", SeatDaysUsed: 10, Participants: 1,
+			ShareCents: ptr(250), CostToDateShareCents: ptr(250), UnusedSpendShareCents: ptr(194)},
 	}, april.FacilityShares)
 
 	// North's class is completed on 5 May. Completing a class leaves its end
@@ -381,6 +386,218 @@ func TestProgramCostMetrics(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, resp.status, resp.body)
 }
 
+// costAnswer is a cost route's answer of type T.
+func costAnswer[T any](t *testing.T, resp routeResponse) T {
+	t.Helper()
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+	var body resource[T]
+	require.NoError(t, json.Unmarshal([]byte(resp.body), &body), resp.body)
+	return body.Data
+}
+
+// A program's cost view shows the records of its current period, or else of
+// the one that ended last, or else of the next, and every facility that
+// offers the program, with or without a record. A facility's view shows its
+// own records and its share of a statewide one. Adult Literacy is offered at
+// North and South.
+func TestProgramCostSummary(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	dept := w.claims(w.deptAdmin)
+	north, south := w.north.ID, w.south.ID
+
+	create := func(body map[string]any) uint {
+		t.Helper()
+		resp := call(t, ts, client, dept, http.MethodPost, "/api/programs/1/costs", body)
+		require.Equal(t, http.StatusCreated, resp.status, resp.body)
+		return costView(t, resp).ID
+	}
+	summary := func(query string) models.ProgramCostSummary {
+		t.Helper()
+		return costAnswer[models.ProgramCostSummary](t, call(t, ts, client, dept, http.MethodGet, "/api/programs/1/costs/summary"+query, nil))
+	}
+	// costIDs is each facility's record, 0 for none.
+	costIDs := func(s models.ProgramCostSummary) map[string]uint {
+		t.Helper()
+		ids := make(map[string]uint)
+		for _, f := range s.Facilities {
+			require.Equal(t, f.CostID == nil, f.Figures == nil, f.FacilityName)
+			if f.CostID != nil {
+				ids[f.FacilityName] = *f.CostID
+			} else {
+				ids[f.FacilityName] = 0
+			}
+		}
+		return ids
+	}
+
+	s := summary("")
+	require.Nil(t, s.Period)
+	require.Empty(t, s.Records)
+	require.Nil(t, s.Totals)
+	require.Equal(t, []models.CostFacilityFigures{{FacilityID: north, FacilityName: "North"}, {FacilityID: south, FacilityName: "South"}}, s.Facilities)
+	require.Zero(t, s.FacilitiesWithCosts)
+
+	// Only a record for next year: it hasn't started, so nothing is measured.
+	next := create(map[string]any{"facility_id": north, "pricing_method": "per_seat",
+		"start_date": "2099-01-01", "end_date": "2099-12-31", "seats_purchased": 10, "price_per_seat_cents": 1000})
+	s = summary("")
+	require.Equal(t, models.CostPeriodUpcoming, *s.Period)
+	require.Len(t, s.Records, 1)
+	require.Equal(t, next, s.Records[0].ID)
+	require.Equal(t, int64(10000), s.Totals.TotalCents)
+	require.Zero(t, s.Totals.CostToDateCents)
+	require.Equal(t, 1, s.Totals.Unmeasured)
+	require.Nil(t, s.Totals.AverageUtilization)
+	require.Equal(t, map[string]uint{"North": next, "South": 0}, costIDs(s))
+	require.Equal(t, 1, s.FacilitiesWithCosts)
+
+	// A statewide record that ended in April comes before next year's. North
+	// used 30 of its 180 seat-days and South 10.
+	april := create(map[string]any{"pricing_method": "bulk",
+		"start_date": "2026-04-01", "end_date": "2026-04-10", "total_amount_cents": 1000})
+	s = summary("")
+	require.Equal(t, models.CostPeriodEnded, *s.Period)
+	require.Equal(t, costDate(t, "2099-01-01"), *s.NextStartDate, "next year's record")
+	require.Len(t, s.Records, 1)
+	require.Equal(t, april, s.Records[0].ID)
+	require.Equal(t, int64(40), s.Records[0].Metrics.SeatDaysUsed)
+	require.Equal(t, int64(1000), s.Totals.TotalCents)
+	require.InDelta(t, 40.0/180*100, *s.Totals.AverageUtilization, 1e-9)
+	require.Equal(t, map[string]uint{"North": april, "South": april}, costIDs(s))
+	require.Equal(t, 2, s.FacilitiesWithCosts)
+	require.Equal(t, int64(750), s.Facilities[0].Figures.TotalCents)
+	require.Equal(t, 3, s.Facilities[0].Figures.Participants)
+	require.Equal(t, int64(250), s.Facilities[1].Figures.TotalCents)
+	require.Equal(t, 1, s.Facilities[1].Figures.Participants)
+
+	// South's view: its share, with the record's utilization.
+	s = summary(fmt.Sprintf("?facility_id=%d", south))
+	require.Equal(t, models.CostPeriodEnded, *s.Period)
+	require.Nil(t, s.NextStartDate, "next year's record is North's")
+	require.Len(t, s.Records, 1)
+	require.Equal(t, int64(250), s.Records[0].Figures.TotalCents)
+	require.Equal(t, int64(1000), s.Records[0].TotalCents, "the record itself is whole")
+	require.Equal(t, int64(250), s.Totals.TotalCents)
+	require.InDelta(t, 40.0/180*100, *s.Totals.AverageUtilization, 1e-9)
+	require.Equal(t, map[string]uint{"South": april}, costIDs(s))
+
+	// A current record at North comes before both. South has none, so its
+	// view still shows April's.
+	current := create(map[string]any{"facility_id": north, "pricing_method": "bulk",
+		"start_date": "2026-05-01", "end_date": "2098-12-31", "total_amount_cents": 5000})
+	s = summary("")
+	require.Equal(t, models.CostPeriodCurrent, *s.Period)
+	require.Len(t, s.Records, 1)
+	require.Equal(t, current, s.Records[0].ID)
+	require.Equal(t, int64(5000), s.Totals.TotalCents)
+	require.Equal(t, map[string]uint{"North": current, "South": 0}, costIDs(s))
+	require.Equal(t, 1, s.FacilitiesWithCosts)
+	s = summary(fmt.Sprintf("?facility_id=%d", north))
+	require.Equal(t, current, s.Records[0].ID)
+	s = summary(fmt.Sprintf("?facility_id=%d", south))
+	require.Equal(t, models.CostPeriodEnded, *s.Period)
+	require.Equal(t, april, s.Records[0].ID)
+
+	// A facility that stops offering the program leaves the view.
+	require.NoError(t, srv.store.Exec(`UPDATE facilities_programs SET deleted_at = ? WHERE program_id = 1 AND facility_id = ?`, time.Now(), south).Error)
+	require.Equal(t, map[string]uint{"North": current}, costIDs(summary("")))
+
+	resp := call(t, ts, client, dept, http.MethodGet, "/api/programs/999/costs/summary", nil)
+	require.Equal(t, http.StatusNotFound, resp.status, resp.body)
+	for _, bad := range []string{"north", "0"} {
+		resp = call(t, ts, client, dept, http.MethodGet, "/api/programs/1/costs/summary?facility_id="+bad, nil)
+		require.Equal(t, http.StatusBadRequest, resp.status, bad)
+	}
+}
+
+// Insights compares programs over their current cost periods. Programs with
+// no current record are listed apart. At one facility, a statewide record
+// counts as that facility's share, but doesn't list a program the facility
+// doesn't offer. Old Program is archived and offered at North, and Welding
+// is offered at North only.
+func TestProgramCostComparison(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	dept := w.claims(w.deptAdmin)
+	north, south := w.north.ID, w.south.ID
+
+	create := func(program uint, body map[string]any) {
+		t.Helper()
+		resp := call(t, ts, client, dept, http.MethodPost, fmt.Sprintf("/api/programs/%d/costs", program), body)
+		require.Equal(t, http.StatusCreated, resp.status, resp.body)
+	}
+	compare := func(query string) models.ProgramCostComparison {
+		t.Helper()
+		return costAnswer[models.ProgramCostComparison](t, call(t, ts, client, dept, http.MethodGet, "/api/programs/cost-comparison"+query, nil))
+	}
+	names := func(c models.ProgramCostComparison) (compared, without []string) {
+		for _, p := range c.Programs {
+			compared = append(compared, p.ProgramName)
+		}
+		for _, p := range c.WithoutCost {
+			without = append(without, p.ProgramName)
+		}
+		return compared, without
+	}
+
+	c := compare("")
+	compared, without := names(c)
+	require.Empty(t, compared)
+	require.Equal(t, []string{"Adult Literacy", "South Only", "Welding"}, without, "not the archived program")
+	require.Empty(t, c.FundingTypes)
+	require.Zero(t, c.Totals.Records)
+
+	create(1, map[string]any{"facility_id": north, "pricing_method": "per_seat",
+		"start_date": "2026-01-01", "end_date": "2099-12-31", "seats_purchased": 10, "price_per_seat_cents": 1000})
+	create(2, map[string]any{"pricing_method": "bulk", "start_date": "2026-01-01", "end_date": "2099-12-31", "total_amount_cents": 5000})
+	create(3, map[string]any{"facility_id": north, "pricing_method": "bulk",
+		"start_date": "2026-01-01", "end_date": "2099-12-31", "total_amount_cents": 300})
+	create(4, map[string]any{"facility_id": south, "pricing_method": "bulk",
+		"start_date": "2026-01-01", "end_date": "2026-01-31", "total_amount_cents": 100})
+
+	// South Only's record has ended, and an archived program with a current
+	// record is compared.
+	c = compare("")
+	compared, without = names(c)
+	require.Equal(t, []string{"Adult Literacy", "Old Program", "Welding"}, compared)
+	require.Equal(t, []string{"South Only"}, without)
+	require.Equal(t, []models.PricingMethod{models.PricingPerSeat}, c.Programs[0].PricingMethods)
+	require.False(t, c.Programs[0].Statewide)
+	require.Equal(t, int64(10000), c.Programs[0].Figures.TotalCents)
+	require.Equal(t, models.FederalGrants, c.Programs[0].FundingType)
+	require.True(t, c.Programs[2].Statewide)
+	require.Equal(t, int64(5000), c.Programs[2].Figures.TotalCents)
+	require.Equal(t, 1, c.Programs[2].Figures.Unmeasured, "Welding's class hasn't started")
+	require.Equal(t, int64(15300), c.Totals.TotalCents)
+	require.Equal(t, 3, c.Totals.Records)
+	require.Len(t, c.FundingTypes, 3)
+	for i, ft := range []models.FundingType{models.FederalGrants, models.Other, models.StateGrants} {
+		require.Equal(t, ft, c.FundingTypes[i].FundingType)
+		require.Equal(t, 1, c.FundingTypes[i].Programs)
+	}
+
+	// At North, Welding's statewide record can't be split yet: no seat has
+	// been used.
+	c = compare(fmt.Sprintf("?facility_id=%d", north))
+	compared, without = names(c)
+	require.Equal(t, []string{"Adult Literacy", "Old Program", "Welding"}, compared)
+	require.Empty(t, without)
+	require.Equal(t, 1, c.Programs[2].Figures.Unsplit)
+	require.Zero(t, c.Programs[2].Figures.TotalCents)
+	require.Equal(t, int64(10300), c.Totals.TotalCents)
+
+	// South has no current record, and doesn't offer Welding.
+	c = compare(fmt.Sprintf("?facility_id=%d", south))
+	compared, without = names(c)
+	require.Empty(t, compared)
+	require.Equal(t, []string{"Adult Literacy", "South Only"}, without)
+	require.Zero(t, c.Totals.TotalCents)
+
+	resp := call(t, ts, client, dept, http.MethodGet, "/api/programs/cost-comparison?facility_id=-1", nil)
+	require.Equal(t, http.StatusBadRequest, resp.status, resp.body)
+}
+
 // Only department and system admins may use the cost routes. Instructors are
 // facility admins assigned to classes, so they and every other facility admin
 // are refused, as are residents.
@@ -399,6 +616,8 @@ func TestProgramCostAccess(t *testing.T) {
 		{http.MethodGet, "/api/programs/1/costs"},
 		{http.MethodGet, cost},
 		{http.MethodGet, cost + "/metrics"},
+		{http.MethodGet, "/api/programs/1/costs/summary"},
+		{http.MethodGet, "/api/programs/cost-comparison"},
 		{http.MethodPost, "/api/programs/1/costs"},
 		{http.MethodPatch, cost},
 	}

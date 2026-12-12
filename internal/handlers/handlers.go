@@ -41,6 +41,8 @@ func (srv *server) routes() []route {
 		{Pattern: "GET /api/programs/{program_id}/costs", Handler: handle(srv.handleIndexProgramCosts), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.View},
 		{Pattern: "GET /api/programs/{program_id}/costs/{cost_id}", Handler: handle(srv.handleShowProgramCost), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.View},
 		{Pattern: "GET /api/programs/{program_id}/costs/{cost_id}/metrics", Handler: handle(srv.handleShowProgramCostMetrics), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.View},
+		{Pattern: "GET /api/programs/{program_id}/costs/summary", Handler: handle(srv.handleShowProgramCostSummary), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.View},
+		{Pattern: "GET /api/programs/cost-comparison", Handler: handle(srv.handleIndexProgramCostComparison), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.View},
 		{Pattern: "POST /api/programs/{program_id}/costs", Handler: handle(srv.handleCreateProgramCost), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.Add},
 		{Pattern: "PATCH /api/programs/{program_id}/costs/{cost_id}", Handler: handle(srv.handleUpdateProgramCost), Access: admin, Allow: costAdmin, Features: prog, Screen: permissions.Programs, Action: permissions.Edit},
 
