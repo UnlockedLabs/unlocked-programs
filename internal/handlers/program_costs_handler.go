@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,14 +41,9 @@ func (srv *server) handleIndexProgramCosts(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		return err
 	}
-	var facilityID *uint
-	if s := r.URL.Query().Get("facility_id"); s != "" {
-		id, err := strconv.ParseUint(s, 10, 32)
-		if err != nil {
-			return newInvalidQueryParamServiceError(err, "facility_id")
-		}
-		f := uint(id)
-		facilityID = &f
+	facilityID, err := facilityIDParam(r)
+	if err != nil {
+		return err
 	}
 	page, perPage := getPaginationInfo(r)
 	costs, total, err := srv.store.ListProgramCosts(programID, facilityID, page, perPage)
@@ -93,16 +89,122 @@ func (srv *server) handleShowProgramCostMetrics(w http.ResponseWriter, r *http.R
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
-	classes, enrollments, err := srv.store.GetProgramCostUsage(&cost.ProgramCost)
+	from, to := models.CostUsageWindow(cost.ProgramCost)
+	classes, enrollments, err := srv.store.GetCostUsage([]uint{programID}, cost.FacilityID, from, to)
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
+	return writeJsonResponse(w, http.StatusOK, models.CalculateCostMetrics(cost.ProgramCost, costToday(r), classes, enrollments))
+}
+
+// handleShowProgramCostSummary answers with a program's cost as its Statewide
+// Program View shows it, or with facility_id as its view at that facility
+// does: the records of the current period (or the last one, or the next),
+// their metrics and their figures added up.
+func (srv *server) handleShowProgramCostSummary(w http.ResponseWriter, r *http.Request, log sLog) error {
+	programID, err := uintPathValue(r, "program_id", "program ID")
+	if err != nil {
+		return err
+	}
+	facilityID, err := facilityIDParam(r)
+	if err != nil {
+		return err
+	}
+	log.add("program_id", programID)
+	costs, err := srv.store.GetProgramCostRecords(programID, facilityID)
+	if err != nil {
+		return newDatabaseServiceError(err)
+	}
+	offered, err := srv.store.GetProgramCostFacilities(programID)
+	if err != nil {
+		return newDatabaseServiceError(err)
+	}
+	usage, err := srv.costUsage(costs)
+	if err != nil {
+		return err
+	}
+	return writeJsonResponse(w, http.StatusOK, models.SummarizeProgramCosts(costs, offered, facilityID, costToday(r), usage))
+}
+
+// handleIndexProgramCostComparison answers with every program's cost over its
+// current period, for the Program Tracking Insights page: at one facility
+// with facility_id, where a statewide record counts as that facility's share,
+// or at all of them.
+func (srv *server) handleIndexProgramCostComparison(w http.ResponseWriter, r *http.Request, log sLog) error {
+	facilityID, err := facilityIDParam(r)
+	if err != nil {
+		return err
+	}
+	costs, err := srv.store.GetCostComparisonRecords(facilityID)
+	if err != nil {
+		return newDatabaseServiceError(err)
+	}
+	today := costToday(r)
+	costs = slices.DeleteFunc(costs, func(c models.ProgramCostView) bool { return !c.Covers(today) })
+	programs, err := srv.store.GetCostPrograms(facilityID, costProgramIDs(costs))
+	if err != nil {
+		return newDatabaseServiceError(err)
+	}
+	usage, err := srv.costUsage(costs)
+	if err != nil {
+		return err
+	}
+	return writeJsonResponse(w, http.StatusOK, models.CompareProgramCosts(programs, costs, facilityID, today, usage))
+}
+
+// costUsage is the classes and enrollments costs are measured from, at every
+// facility, so a statewide record can be split between them.
+func (srv *server) costUsage(costs []models.ProgramCostView) (models.CostUsage, error) {
+	records := make([]models.ProgramCost, 0, len(costs))
+	for _, c := range costs {
+		records = append(records, c.ProgramCost)
+	}
+	from, to := models.CostUsageWindow(records...)
+	classes, enrollments, err := srv.store.GetCostUsage(costProgramIDs(costs), nil, from, to)
+	if err != nil {
+		return models.CostUsage{}, newDatabaseServiceError(err)
+	}
+	return models.NewCostUsage(classes, enrollments), nil
+}
+
+// costProgramIDs is the programs of costs, each once.
+func costProgramIDs(costs []models.ProgramCostView) []uint {
+	var ids []uint
+	for _, c := range costs {
+		if !slices.Contains(ids, c.ProgramID) {
+			ids = append(ids, c.ProgramID)
+		}
+	}
+	return ids
+}
+
+// costToday is today's date in the caller's time zone, which cost metrics are
+// measured to.
+func costToday(r *http.Request) time.Time {
 	tz, err := time.LoadLocation(claimsFrom(r).TimeZone)
 	if err != nil {
 		tz = time.UTC
 	}
-	today := models.DateIn(time.Now(), tz)
-	return writeJsonResponse(w, http.StatusOK, models.CalculateCostMetrics(cost.ProgramCost, today, classes, enrollments))
+	return models.DateIn(time.Now(), tz)
+}
+
+// facilityIDParam is the facility_id query parameter, nil when it's missing.
+// The cost routes are for department and system admins, who may name any
+// facility.
+func facilityIDParam(r *http.Request) (*uint, error) {
+	s := r.URL.Query().Get("facility_id")
+	if s == "" {
+		return nil, nil
+	}
+	id, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || id == 0 {
+		if err == nil {
+			err = errors.New("id is 0")
+		}
+		return nil, newInvalidQueryParamServiceError(err, "facility_id")
+	}
+	f := uint(id)
+	return &f, nil
 }
 
 func (srv *server) handleCreateProgramCost(w http.ResponseWriter, r *http.Request, log sLog) error {

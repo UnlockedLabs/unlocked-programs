@@ -11,12 +11,13 @@ import (
 // produced. Use is counted in seat-days: one seat, used or available, for one
 // day, so a class that ends partway through the period doesn't read as waste.
 
-// CostClass is a class a cost record pays for: its facility, its capacity and
-// the dates it runs. EndDate is nil for a class with no end date. CompletedAt
-// is when the class was last marked Completed, nil if it isn't Completed:
-// completing a class doesn't change its end date.
+// CostClass is a class a cost record pays for: its program and facility, its
+// capacity and the dates it runs. EndDate is nil for a class with no end date.
+// CompletedAt is when the class was last marked Completed, nil if it isn't
+// Completed: completing a class doesn't change its end date.
 type CostClass struct {
 	ID           uint
+	ProgramID    uint
 	FacilityID   uint
 	FacilityName string
 	Timezone     string
@@ -61,11 +62,16 @@ type ProgramCostMetrics struct {
 	// DaysMeasured is the days of the period up to and including today.
 	DaysMeasured int `json:"days_measured"`
 	// MeasuredThrough is the last day measured, nil before the period starts.
-	MeasuredThrough   *time.Time `json:"measured_through"`
-	SeatDaysUsed      int64      `json:"seat_days_used"`
-	SeatDaysAvailable int64      `json:"seat_days_available"`
+	MeasuredThrough *time.Time `json:"measured_through"`
+	// ClassDays is the days measured with one of the classes running. Seats
+	// are available only on those days, so with none there is no use to
+	// measure.
+	ClassDays         int   `json:"class_days"`
+	SeatDaysUsed      int64 `json:"seat_days_used"`
+	SeatDaysAvailable int64 `json:"seat_days_available"`
 	// AverageUtilization is SeatDaysUsed / SeatDaysAvailable as a percentage,
-	// capped at 100. It is nil when no seat-days were available.
+	// capped at 100. It is nil when no seat-days were available, or when
+	// capacity is missing (see MissingCapacity).
 	AverageUtilization *float64 `json:"average_utilization"`
 	TotalCents         int64    `json:"total_cents"`
 	// CostToDateCents is the total prorated to the days measured.
@@ -81,19 +87,55 @@ type ProgramCostMetrics struct {
 	Completions             int    `json:"completions"`
 	CostPerParticipantCents *int64 `json:"cost_per_participant_cents"`
 	CostPerCompletionCents  *int64 `json:"cost_per_completion_cents"`
-	// FacilityShares splits a statewide record's total between the facilities
-	// with a class running on a day measured, by the seat-days used at each.
-	// It is nil for a facility's own record.
+	// ActiveResidents is the residents using a seat today: enrolled, not yet
+	// closed, in a class running today. It is 0 when today isn't a day of the
+	// period.
+	ActiveResidents int `json:"active_residents"`
+	// MissingCapacity is, for a bulk record, each facility with classes
+	// running in the days measured that have no capacity. A bulk record's
+	// seats are its classes' capacity, so while any is missing, utilization
+	// and unused spend can't be worked out. It is nil when none is missing.
+	MissingCapacity []CostMissingCapacity `json:"missing_capacity"`
+	// Months is each calendar month of the days measured, oldest first, nil
+	// before the period starts.
+	Months []CostMonth `json:"months"`
+	// FacilityShares splits a statewide record between the facilities with a
+	// class running on a day measured, by the seat-days used at each. It is
+	// nil for a facility's own record.
 	FacilityShares []CostFacilityShare `json:"facility_shares"`
 }
 
-// CostFacilityShare is one facility's part of a statewide record. ShareCents
-// is nil when no seat was used at any facility.
-type CostFacilityShare struct {
+// CostMissingCapacity is how many of a facility's classes have no capacity.
+type CostMissingCapacity struct {
 	FacilityID   uint   `json:"facility_id"`
 	FacilityName string `json:"facility_name"`
-	SeatDaysUsed int64  `json:"seat_days_used"`
-	ShareCents   *int64 `json:"share_cents"`
+	Classes      int    `json:"classes"`
+}
+
+// CostMonth is one calendar month of a record's days measured. Month is
+// YYYY-MM. AverageUtilization is the month's, worked out like the record's,
+// and nil when the record's is or the month had no seat-days available.
+type CostMonth struct {
+	Month              string   `json:"month"`
+	SeatDaysUsed       int64    `json:"seat_days_used"`
+	SeatDaysAvailable  int64    `json:"seat_days_available"`
+	AverageUtilization *float64 `json:"average_utilization"`
+}
+
+// CostFacilityShare is one facility's part of a statewide record: the seat-days
+// used there, its residents counted as the record's are, and the record's
+// total, cost to date and unused spend split by seat-days used. The money is
+// nil when no seat was used at any facility, and UnusedSpendShareCents also
+// when the record's unused spend is.
+type CostFacilityShare struct {
+	FacilityID            uint   `json:"facility_id"`
+	FacilityName          string `json:"facility_name"`
+	SeatDaysUsed          int64  `json:"seat_days_used"`
+	Participants          int    `json:"participants"`
+	Completions           int    `json:"completions"`
+	ShareCents            *int64 `json:"share_cents"`
+	CostToDateShareCents  *int64 `json:"cost_to_date_share_cents"`
+	UnusedSpendShareCents *int64 `json:"unused_spend_share_cents"`
 }
 
 // DateOf is the calendar date a date column holds.
@@ -114,10 +156,11 @@ func DateIn(t time.Time, loc *time.Location) time.Time {
 // A seat is in use from the day a resident is enrolled through the day the
 // enrollment closes, whatever the closing status, or through today while it
 // is open. It counts only on days of the period when its class runs. Seats
-// available each day are the seats purchased for a per-seat record, and the
-// combined capacity of the classes running that day for a bulk record, so a
-// bulk record's days with no class running count for nothing. Enrollment times
-// are read as dates in the time zone of the class's facility.
+// are available only on days a class runs: the seats purchased for a per-seat
+// record, and the combined capacity of the classes running that day for a
+// bulk record. Days with no class running count for nothing, so a record with
+// none has no utilization. Enrollment times are read as dates in the time
+// zone of the class's facility.
 func CalculateCostMetrics(cost ProgramCost, today time.Time, classes []CostClass, enrollments []CostEnrollment) ProgramCostMetrics {
 	p := newCostPeriod(cost, today)
 	m := ProgramCostMetrics{
@@ -130,31 +173,49 @@ func CalculateCostMetrics(cost ProgramCost, today time.Time, classes []CostClass
 		last := p.start.AddDate(0, 0, p.measured-1)
 		m.MeasuredThrough = &last
 	}
+	perSeat := cost.PricingMethod == PricingPerSeat && cost.SeatsPurchased != nil
 
-	// The days measured each class runs, and the capacity running each day.
+	// The days measured each class runs, and how many classes run each day
+	// and their combined capacity.
 	type classDays struct {
 		class  CostClass
 		lo, hi int
 	}
 	byID := make(map[uint]classDays, len(classes))
+	running := make([]int, p.measured)
 	capacity := make([]int64, p.measured)
+	missing := make(map[uint]*CostMissingCapacity)
 	locations := make(map[string]*time.Location)
 	for _, c := range classes {
 		lo, hi := p.clip(DateOf(c.StartDate), c.lastDay(location(locations, c.Timezone)))
 		byID[c.ID] = classDays{class: c, lo: lo, hi: hi}
 		for d := lo; d <= hi; d++ {
+			running[d]++
 			capacity[d] += c.Capacity
+		}
+		if !perSeat && lo <= hi && c.Capacity <= 0 {
+			if missing[c.FacilityID] == nil {
+				missing[c.FacilityID] = &CostMissingCapacity{FacilityID: c.FacilityID, FacilityName: c.FacilityName}
+			}
+			missing[c.FacilityID].Classes++
 		}
 	}
 
+	// usedFrom counts the seats that start being used on each day and stop
+	// after it, so a running sum is the seats in use each day.
+	usedFrom := make([]int64, p.measured+1)
 	usedAt := make(map[uint]int64)
 	participants := make(map[uint]bool)
 	completed := make(map[uint]bool)
+	participantsAt := make(map[atFacility]bool)
+	completedAt := make(map[atFacility]bool)
+	active := make(map[uint]bool)
 	for _, e := range enrollments {
 		cd, ok := byID[e.CohortID]
 		if !ok {
 			continue
 		}
+		at := atFacility{cd.class.FacilityID, e.UserID}
 		loc := location(locations, cd.class.Timezone)
 		var end *time.Time
 		if e.EndedAt != nil {
@@ -162,6 +223,7 @@ func CalculateCostMetrics(cost ProgramCost, today time.Time, classes []CostClass
 			end = &d
 			if e.Status == EnrollmentCompleted && p.inPeriod(d) {
 				completed[e.UserID] = true
+				completedAt[at] = true
 			}
 		}
 		if e.EnrolledAt == nil {
@@ -173,66 +235,129 @@ func CalculateCostMetrics(cost ProgramCost, today time.Time, classes []CostClass
 			continue
 		}
 		usedAt[cd.class.FacilityID] += int64(hi - lo + 1)
+		usedFrom[lo]++
+		usedFrom[hi+1]--
 		participants[e.UserID] = true
+		participantsAt[at] = true
+		if e.EndedAt == nil && p.isToday(hi) {
+			active[e.UserID] = true
+		}
 	}
 
+	available := make([]int64, p.measured)
+	for d := range p.measured {
+		if running[d] == 0 {
+			continue
+		}
+		m.ClassDays++
+		available[d] = capacity[d]
+		if perSeat {
+			available[d] = *cost.SeatsPurchased
+		}
+		m.SeatDaysAvailable += available[d]
+	}
 	for _, used := range usedAt {
 		m.SeatDaysUsed += used
 	}
-	if cost.PricingMethod == PricingPerSeat && cost.SeatsPurchased != nil {
-		m.SeatDaysAvailable = *cost.SeatsPurchased * int64(p.measured)
-	} else {
-		for _, c := range capacity {
-			m.SeatDaysAvailable += c
-		}
+	for _, mc := range missing {
+		m.MissingCapacity = append(m.MissingCapacity, *mc)
 	}
+	sort.Slice(m.MissingCapacity, func(i, j int) bool {
+		a, b := m.MissingCapacity[i], m.MissingCapacity[j]
+		if a.FacilityName != b.FacilityName {
+			return a.FacilityName < b.FacilityName
+		}
+		return a.FacilityID < b.FacilityID
+	})
+	measurable := len(m.MissingCapacity) == 0
 
 	m.CostToDateCents = m.TotalCents
 	if p.measured < p.days {
 		m.CostToDateCents = roundCents(float64(m.TotalCents) * float64(p.measured) / float64(p.days))
 	}
-	if m.SeatDaysAvailable > 0 {
-		used := math.Min(float64(m.SeatDaysUsed)/float64(m.SeatDaysAvailable), 1)
+	if measurable && m.SeatDaysAvailable > 0 {
+		used := utilization(m.SeatDaysUsed, m.SeatDaysAvailable)
 		percent := used * 100
 		unused := roundCents(float64(m.CostToDateCents) * (1 - used))
 		m.AverageUtilization, m.UnusedSpendCents = &percent, &unused
 	}
 
+	var inUse int64
+	for d := range p.measured {
+		inUse += usedFrom[d]
+		month := p.start.AddDate(0, 0, d).Format("2006-01")
+		if len(m.Months) == 0 || m.Months[len(m.Months)-1].Month != month {
+			m.Months = append(m.Months, CostMonth{Month: month})
+		}
+		cm := &m.Months[len(m.Months)-1]
+		cm.SeatDaysUsed += inUse
+		cm.SeatDaysAvailable += available[d]
+	}
+	for i, cm := range m.Months {
+		if measurable && cm.SeatDaysAvailable > 0 {
+			percent := utilization(cm.SeatDaysUsed, cm.SeatDaysAvailable) * 100
+			m.Months[i].AverageUtilization = &percent
+		}
+	}
+
 	m.Participants, m.Completions = len(participants), len(completed)
 	m.CostPerParticipantCents = perCents(m.TotalCents, m.Participants)
 	m.CostPerCompletionCents = perCents(m.TotalCents, m.Completions)
+	m.ActiveResidents = len(active)
 
 	if cost.FacilityID == nil {
 		// Each facility with a class running on a day measured, by name.
-		var facilities []CostFacilityShare
+		var shares []CostFacilityShare
 		seen := make(map[uint]bool)
 		for _, cd := range byID {
-			if cd.lo > cd.hi || seen[cd.class.FacilityID] {
+			f := cd.class.FacilityID
+			if cd.lo > cd.hi || seen[f] {
 				continue
 			}
-			seen[cd.class.FacilityID] = true
-			facilities = append(facilities, CostFacilityShare{
-				FacilityID:   cd.class.FacilityID,
-				FacilityName: cd.class.FacilityName,
-				SeatDaysUsed: usedAt[cd.class.FacilityID],
-			})
+			seen[f] = true
+			shares = append(shares, CostFacilityShare{FacilityID: f, FacilityName: cd.class.FacilityName, SeatDaysUsed: usedAt[f]})
 		}
-		sort.Slice(facilities, func(i, j int) bool {
-			if facilities[i].FacilityName != facilities[j].FacilityName {
-				return facilities[i].FacilityName < facilities[j].FacilityName
+		sort.Slice(shares, func(i, j int) bool {
+			if shares[i].FacilityName != shares[j].FacilityName {
+				return shares[i].FacilityName < shares[j].FacilityName
 			}
-			return facilities[i].FacilityID < facilities[j].FacilityID
+			return shares[i].FacilityID < shares[j].FacilityID
 		})
-		weights := make([]int64, len(facilities))
-		for i, f := range facilities {
-			weights[i] = f.SeatDaysUsed
+		participantsOf, completionsOf := countByFacility(participantsAt), countByFacility(completedAt)
+		weights := make([]int64, len(shares))
+		for i, s := range shares {
+			shares[i].Participants = participantsOf[s.FacilityID]
+			shares[i].Completions = completionsOf[s.FacilityID]
+			weights[i] = s.SeatDaysUsed
 		}
-		for i, share := range splitCents(m.TotalCents, weights) {
-			facilities[i].ShareCents = &share
+		if totals := splitCents(m.TotalCents, weights); totals != nil {
+			toDate := splitCents(m.CostToDateCents, weights)
+			var unused []int64
+			if m.UnusedSpendCents != nil {
+				unused = splitCents(*m.UnusedSpendCents, weights)
+			}
+			for i := range shares {
+				shares[i].ShareCents, shares[i].CostToDateShareCents = &totals[i], &toDate[i]
+				if unused != nil {
+					shares[i].UnusedSpendShareCents = &unused[i]
+				}
+			}
 		}
-		m.FacilityShares = facilities
+		m.FacilityShares = shares
 	}
 	return m
+}
+
+// atFacility is a resident at one facility.
+type atFacility struct{ facility, user uint }
+
+// countByFacility is how many residents of set are at each facility.
+func countByFacility(set map[atFacility]bool) map[uint]int {
+	counts := make(map[uint]int)
+	for at := range set {
+		counts[at.facility]++
+	}
+	return counts
 }
 
 // costPeriod is a cost record's days, counted from 0 on its start date.
@@ -241,13 +366,22 @@ type costPeriod struct {
 	// days is every day of the period, measured those up to and including
 	// today.
 	days, measured int
+	// today is today's day of the period, outside 0 to days-1 when today
+	// isn't in it.
+	today int
 }
 
 func newCostPeriod(cost ProgramCost, today time.Time) costPeriod {
 	p := costPeriod{start: DateOf(cost.StartDate)}
 	p.days = p.index(DateOf(cost.EndDate)) + 1
-	p.measured = min(max(p.index(DateOf(today))+1, 0), p.days)
+	p.today = p.index(DateOf(today))
+	p.measured = min(max(p.today+1, 0), p.days)
 	return p
+}
+
+// isToday reports whether day d of the period is today.
+func (p costPeriod) isToday(d int) bool {
+	return d == p.today && p.today >= 0 && p.today < p.days
 }
 
 // index is date's day of the period: negative before it starts, days or more
@@ -283,6 +417,11 @@ func location(cache map[string]*time.Location, tz string) *time.Location {
 	}
 	cache[tz] = loc
 	return loc
+}
+
+// utilization is used over available, capped at 1. available is more than 0.
+func utilization(used, available int64) float64 {
+	return math.Min(float64(used)/float64(available), 1)
 }
 
 func roundCents(cents float64) int64 {
