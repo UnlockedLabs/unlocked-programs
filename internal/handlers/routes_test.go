@@ -575,6 +575,8 @@ func TestRouteAccess(t *testing.T) {
 		{http.MethodGet, "/api/programs/1/costs", "", deptAdminOnly, true},
 		{http.MethodGet, "/api/programs/1/costs/1", "", deptAdminOnly, true},
 		{http.MethodGet, "/api/programs/1/costs/1/metrics", "", deptAdminOnly, true},
+		{http.MethodGet, "/api/programs/1/costs/summary", "", deptAdminOnly, true},
+		{http.MethodGet, "/api/programs/cost-comparison", "", deptAdminOnly, true},
 		{http.MethodPost, "/api/programs/1/costs", "", deptAdminOnly, true},
 		{http.MethodPatch, "/api/programs/1/costs/1", "", deptAdminOnly, true},
 
