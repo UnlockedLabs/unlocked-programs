@@ -134,6 +134,65 @@ func (db *DB) UpdateProgramCost(programID, costID uint, edit func(*models.Progra
 	return &cost, conflicts, nil
 }
 
+// GetProgramCostUsage is what cost's metrics are measured from: the classes it
+// pays for, which are its program's classes at its facility (at every
+// facility for a statewide record) other than cancelled ones, and their
+// enrollments. Completing a class leaves its end date as scheduled, so a
+// Completed class's completion time comes from its history.
+func (db *DB) GetProgramCostUsage(cost *models.ProgramCost) ([]models.CostClass, []models.CostEnrollment, error) {
+	q := db.Table("program_class_cohorts AS c").
+		Select("c.id, c.facility_id, f.name AS facility_name, f.timezone, c.capacity, c.start_dt AS start_date, c.end_dt AS end_date").
+		Joins("JOIN facilities AS f ON f.id = c.facility_id").
+		Where("c.program_id = ? AND c.deleted_at IS NULL AND c.status <> ?", cost.ProgramID, models.Cancelled)
+	if cost.FacilityID != nil {
+		q = q.Where("c.facility_id = ?", *cost.FacilityID)
+	}
+	var classes []models.CostClass
+	if err := q.Order("c.id").Scan(&classes).Error; err != nil {
+		return nil, nil, newGetRecordsDBError(err, "program classes")
+	}
+	if len(classes) == 0 {
+		return classes, nil, nil
+	}
+	ids := make([]uint, 0, len(classes))
+	for _, c := range classes {
+		ids = append(ids, c.ID)
+	}
+
+	// Each change of a Completed class to Completed, oldest first, so the last
+	// one is when it was completed.
+	var completions []struct {
+		ParentRefID uint
+		CreatedAt   time.Time
+	}
+	if err := db.Table("program_classes_history AS h").
+		Select("h.parent_ref_id, h.created_at").
+		Joins("JOIN program_class_cohorts AS c ON c.id = h.parent_ref_id").
+		Where("h.table_name = ? AND h.parent_ref_id IN ? AND c.status = ?", models.TableNameCohort, ids, models.Completed).
+		Where("h.after_update->>'status' = ? AND h.before_update->>'status' IS DISTINCT FROM ?", models.Completed, models.Completed).
+		Order("h.created_at, h.id").Scan(&completions).Error; err != nil {
+		return nil, nil, newGetRecordsDBError(err, "program class history")
+	}
+	completedAt := make(map[uint]time.Time, len(completions))
+	for _, c := range completions {
+		completedAt[c.ParentRefID] = c.CreatedAt
+	}
+	for i := range classes {
+		if t, ok := completedAt[classes[i].ID]; ok {
+			classes[i].CompletedAt = &t
+		}
+	}
+
+	var enrollments []models.CostEnrollment
+	if err := db.Table("program_class_enrollments").
+		Select("user_id, cohort_id, enrollment_status AS status, enrolled_at, enrollment_ended_at AS ended_at").
+		Where("cohort_id IN ? AND deleted_at IS NULL", ids).
+		Order("id").Scan(&enrollments).Error; err != nil {
+		return nil, nil, newGetRecordsDBError(err, "program class enrollments")
+	}
+	return classes, enrollments, nil
+}
+
 // lockProgram locks program programID's row until tx ends. Every cost save
 // takes it first, so the saves of one program's records run one at a time and
 // two of them can't both pass the overlap check.

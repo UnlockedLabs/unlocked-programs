@@ -76,6 +76,35 @@ func (srv *server) handleShowProgramCost(w http.ResponseWriter, r *http.Request,
 	return writeJsonResponse(w, http.StatusOK, cost)
 }
 
+// handleShowProgramCostMetrics answers with what a cost record's money bought:
+// utilization, unused spend and cost per outcome. Today is the caller's.
+func (srv *server) handleShowProgramCostMetrics(w http.ResponseWriter, r *http.Request, log sLog) error {
+	programID, err := uintPathValue(r, "program_id", "program ID")
+	if err != nil {
+		return err
+	}
+	costID, err := uintPathValue(r, "cost_id", "cost ID")
+	if err != nil {
+		return err
+	}
+	log.add("program_id", programID)
+	log.add("cost_id", costID)
+	cost, err := srv.store.GetProgramCost(programID, costID)
+	if err != nil {
+		return newDatabaseServiceError(err)
+	}
+	classes, enrollments, err := srv.store.GetProgramCostUsage(&cost.ProgramCost)
+	if err != nil {
+		return newDatabaseServiceError(err)
+	}
+	tz, err := time.LoadLocation(claimsFrom(r).TimeZone)
+	if err != nil {
+		tz = time.UTC
+	}
+	today := models.DateIn(time.Now(), tz)
+	return writeJsonResponse(w, http.StatusOK, models.CalculateCostMetrics(cost.ProgramCost, today, classes, enrollments))
+}
+
 func (srv *server) handleCreateProgramCost(w http.ResponseWriter, r *http.Request, log sLog) error {
 	programID, err := uintPathValue(r, "program_id", "program ID")
 	if err != nil {
