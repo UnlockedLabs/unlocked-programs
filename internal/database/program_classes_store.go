@@ -64,6 +64,16 @@ func (db *DB) GetCohortByID(id int) (*models.ProgramClassCohort, error) {
 	return content, nil
 }
 
+// GetCohortsByIDs is the cohorts with these ids, without their relations. An id
+// with no cohort is left out.
+func (db *DB) GetCohortsByIDs(ids []int) ([]models.ProgramClassCohort, error) {
+	var cohorts []models.ProgramClassCohort
+	if err := db.Where("id IN ?", ids).Find(&cohorts).Error; err != nil {
+		return nil, newGetRecordsDBError(err, "program classes")
+	}
+	return cohorts, nil
+}
+
 func (db *DB) GetCohortsForFacility(args *models.QueryContext) ([]models.ProgramClassCohort, error) {
 	return db.GetClasses(args, &args.FacilityID)
 }

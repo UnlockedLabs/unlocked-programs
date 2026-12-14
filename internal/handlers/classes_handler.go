@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/UnlockedLabs/unlocked-contracts/features"
@@ -304,8 +305,8 @@ func (srv *server) handleUpdateClass(w http.ResponseWriter, r *http.Request, log
 	return writeJsonResponse(w, http.StatusOK, updated)
 }
 
-// classIDsFromQuery is the ?id= list of a bulk class update. It fails when the
-// list is empty or any ID isn't a positive integer.
+// classIDsFromQuery is the ?id= list of a bulk class update, sorted and without
+// repeats. It fails when the list is empty or any ID isn't a positive integer.
 func classIDsFromQuery(r *http.Request) ([]int, error) {
 	raw := r.URL.Query()["id"]
 	if len(raw) == 0 {
@@ -319,21 +320,48 @@ func classIDsFromQuery(r *http.Request) ([]int, error) {
 		}
 		ids = append(ids, id)
 	}
-	return ids, nil
+	slices.Sort(ids)
+	return slices.Compact(ids), nil
 }
 
+// handleUpdateClasses changes the status of the listed classes. Any other field
+// in the body is ignored, as the single-class update ignores the ones it doesn't
+// take.
 func (srv *server) handleUpdateClasses(w http.ResponseWriter, r *http.Request, log sLog) error {
 	classIDs, err := classIDsFromQuery(r)
 	if err != nil {
 		return newInvalidIdServiceError(err, "class ID")
 	}
-	classMap := make(map[string]any)
-	if err := json.NewDecoder(r.Body).Decode(&classMap); err != nil {
+	body := struct {
+		Status models.ClassStatus `json:"status"`
+	}{}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		return newJSONReqBodyServiceError(err)
+	}
+	if !slices.Contains(models.AllClassStatuses, body.Status) {
+		return newBadRequestServiceError(fmt.Errorf("unknown class status %q", body.Status), "invalid class status")
+	}
+
+	classes, err := srv.store.GetCohortsByIDs(classIDs)
+	if err != nil {
+		return newDatabaseServiceError(err)
+	}
+	if len(classes) != len(classIDs) {
+		return newBadRequestServiceError(errors.New("a listed class does not exist"), "program classes not found")
+	}
+	for _, class := range classes {
+		if class.CannotUpdateClass() {
+			return newBadRequestServiceError(fmt.Errorf("class %d is completed, cancelled or archived", class.ID),
+				"cannot perform action on class that is completed cancelled or archived")
+		}
 	}
 
 	claims := claimsFrom(r)
-	classMap["update_user_id"] = claims.UserID
+	// UpdateProgramCohorts compares the status as a string, not a ClassStatus.
+	classMap := map[string]any{
+		"status":         string(body.Status),
+		"update_user_id": claims.UserID,
+	}
 
 	if err := srv.WithUserContext(r).UpdateProgramCohorts(classIDs, classMap); err != nil {
 		return newDatabaseServiceError(err)
