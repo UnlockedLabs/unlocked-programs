@@ -64,6 +64,9 @@ type Facility struct {
 	DatabaseFields
 	Name     string `gorm:"size:255;not null" json:"name"`
 	Timezone string `gorm:"size:255;not null" json:"timezone"`
+	// LocationType is core's: programs, classes and rooms belong to
+	// institutions only.
+	LocationType users.LocationType `gorm:"size:1;not null;default:I" json:"location_type"`
 
 	// Programs is always null, as it was in core.
 	Programs []Program `json:"programs" gorm:"-"`

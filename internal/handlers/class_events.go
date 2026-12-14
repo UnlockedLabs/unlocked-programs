@@ -231,7 +231,7 @@ func (srv *server) handlePatchEventOverride(w http.ResponseWriter, r *http.Reque
 		}
 		claims := claimsFrom(r)
 		allowedRoles := []users.Role{users.FacilityAdmin, users.DepartmentAdmin}
-		if claims.Role == users.FacilityAdmin {
+		if !claims.CanSwitchFacility() {
 			allowedRoles = []users.Role{users.FacilityAdmin}
 		}
 		name, err := srv.store.GetInstructorNameByID(*req.InstructorID, class.FacilityID, allowedRoles...)

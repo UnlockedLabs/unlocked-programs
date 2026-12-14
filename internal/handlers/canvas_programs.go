@@ -15,7 +15,6 @@ import (
 
 	"github.com/UnlockedLabs/unlocked-contracts/features"
 	"github.com/UnlockedLabs/unlocked-contracts/providerplatforms"
-	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/database"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	log "github.com/sirupsen/logrus"
@@ -443,8 +442,8 @@ func canvasNumericMatches(value *int64, val string) bool {
 // (< 5 min old). On cache miss or stale entry a loading placeholder is written
 // to KV and warmCanvasProgramCache is fired in the background, returning a
 // Loading=true entry so the frontend can poll until data is ready.
-// When adminRole is FacilityAdmin, enrollment counts are scoped to facilityID.
-func (srv *server) getCanvasProviderPrograms(facilityID uint, adminRole users.Role) ([]models.ProgramsOverviewTable, error) {
+// When facilityScoped, enrollment counts are scoped to facilityID.
+func (srv *server) getCanvasProviderPrograms(facilityID uint, facilityScoped bool) ([]models.ProgramsOverviewTable, error) {
 	providers, err := srv.activeProviders(context.Background())
 	if err != nil {
 		return nil, err
@@ -456,7 +455,7 @@ func (srv *server) getCanvasProviderPrograms(facilityID uint, adminRole users.Ro
 	var result []models.ProgramsOverviewTable
 
 	scopedFacilityID := uint(0)
-	if adminRole == users.FacilityAdmin {
+	if facilityScoped {
 		scopedFacilityID = facilityID
 	}
 
@@ -951,7 +950,7 @@ func (srv *server) fetchCanvasClassesAllProvidersAllFacilities() ([]models.Progr
 	if err != nil {
 		return nil, nil, err
 	}
-	facilities, err := srv.store.GetAllFacilitiesOrdered()
+	facilities, err := srv.store.GetInstitutionsOrdered()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1293,7 +1292,7 @@ func (srv *server) handleGetCanvasClassesByFacility(w http.ResponseWriter, r *ht
 	entries := listing.Courses
 
 	// Get all facilities.
-	facilities, err := srv.store.GetAllFacilitiesOrdered()
+	facilities, err := srv.store.GetInstitutionsOrdered()
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
