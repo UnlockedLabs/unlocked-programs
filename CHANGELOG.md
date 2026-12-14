@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.0](https://github.com/UnlockedLabs/unlocked-programs/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* **costs:** measure utilization, unused spend and cost per outcome for a cost record (EN-343) ([#25](https://github.com/UnlockedLabs/unlocked-programs/issues/25)) ([2c2517a](https://github.com/UnlockedLabs/unlocked-programs/commit/2c2517ac3c875375d736e2914e774be12118f280))
+* **costs:** save what a facility or the state pays for a program (EN-342) ([#20](https://github.com/UnlockedLabs/unlocked-programs/issues/20)) ([52dc83e](https://github.com/UnlockedLabs/unlocked-programs/commit/52dc83e352df383713a2e633f993a09b9ce822fd))
+* **permissions:** check user group permissions on every program route (EN-224) ([#19](https://github.com/UnlockedLabs/unlocked-programs/issues/19)) ([f2f072d](https://github.com/UnlockedLabs/unlocked-programs/commit/f2f072d47459b70e487c0320a8c969bd3d819ce2))
+* **programs:** treat Central Office admins as seeing every facility, keep programs at institutions and check the Program Costs screen (EN-225) ([#24](https://github.com/UnlockedLabs/unlocked-programs/issues/24)) ([da48d70](https://github.com/UnlockedLabs/unlocked-programs/commit/da48d7050eec6eab0a940f7bf35163f00c21dd50))
+
+
+### Bug Fixes
+
+* **classes:** bulk class edit saves the status only (EN-304) ([#26](https://github.com/UnlockedLabs/unlocked-programs/issues/26)) ([bc5d002](https://github.com/UnlockedLabs/unlocked-programs/commit/bc5d002b9f84450c6dc2ff2b7c960d8add2c3847))
+* **classes:** remove the per-class missing-attendance route (EN-241) ([#28](https://github.com/UnlockedLabs/unlocked-programs/issues/28)) ([b1d228b](https://github.com/UnlockedLabs/unlocked-programs/commit/b1d228b28f6da273c83232335e73ee7a82fa4f0e))
+* **costs:** give the cost routes a permission screen so the server starts (EN-342) ([#23](https://github.com/UnlockedLabs/unlocked-programs/issues/23)) ([3de654c](https://github.com/UnlockedLabs/unlocked-programs/commit/3de654c1b7bccaae279c5ac08feb89ca3ff79b83))
+* **enrollments:** end enrollments on the transfer date (EN-300) ([#22](https://github.com/UnlockedLabs/unlocked-programs/issues/22)) ([e77b20e](https://github.com/UnlockedLabs/unlocked-programs/commit/e77b20e604e0bf6c68087ca53e1b1c2ce52d053a))
+
 ## [0.2.0](https://github.com/UnlockedLabs/unlocked-programs/compare/v0.1.3...v0.2.0) (2026-11-13)
 
 
