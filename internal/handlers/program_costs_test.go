@@ -599,9 +599,9 @@ func TestProgramCostComparison(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, resp.status, resp.body)
 }
 
-// Only department and system admins may use the cost routes. Instructors are
-// facility admins assigned to classes, so they and every other facility admin
-// are refused, as are residents.
+// Only admins who see every facility may use the cost routes. Instructors are
+// facility admins assigned to classes, so they and every other institution
+// admin are refused, as are residents.
 func TestProgramCostAccess(t *testing.T) {
 	ts, client, srv, lms := newRouteTest(t)
 	w := seedPrograms(t, srv.store, lms)
@@ -645,6 +645,27 @@ func TestProgramCostAccess(t *testing.T) {
 	var count int64
 	require.NoError(t, srv.store.Model(&models.ProgramCost{}).Count(&count).Error)
 	require.Equal(t, int64(1), count, "only the department admin's record was saved")
+}
+
+// An admin at Central Office has the facility admin role but sees every
+// facility, so they use every cost route as a department admin does.
+func TestProgramCostCentralOffice(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	_, office := newOfficeAdmin(t, srv, w)
+
+	resp := call(t, ts, client, office, http.MethodPost, "/api/programs/1/costs", map[string]any{
+		"facility_id": w.north.ID, "pricing_method": "bulk", "start_date": "2026-01-01", "total_amount_cents": 1,
+	})
+	require.Equal(t, http.StatusCreated, resp.status, resp.body)
+	cost := fmt.Sprintf("/api/programs/1/costs/%d", costView(t, resp).ID)
+
+	for _, path := range []string{"/api/programs/1/costs", cost, cost + "/metrics", "/api/programs/1/costs/summary", "/api/programs/cost-comparison"} {
+		resp := call(t, ts, client, office, http.MethodGet, path, nil)
+		require.Equal(t, http.StatusOK, resp.status, "%s: %s", path, resp.body)
+	}
+	resp = call(t, ts, client, office, http.MethodPatch, cost, map[string]any{"total_amount_cents": 2})
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
 }
 
 // Cost comes only from the cost routes: a program's own answers don't carry
