@@ -939,6 +939,11 @@ func TestProgramCostsExportAccess(t *testing.T) {
 	dept.Permissions = map[permissions.Screen]permissions.Grant{permissions.Costs: {}}
 	resp = call(t, ts, client, dept, http.MethodPost, "/api/reports/generate", body)
 	require.Equal(t, http.StatusOK, resp.status, resp.body)
+
+	// An admin at Central Office exports costs as a department admin does.
+	_, office := newOfficeAdmin(t, srv, w)
+	resp = call(t, ts, client, office, http.MethodPost, "/api/reports/generate", body)
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
 }
 
 // Excel gets the whole percentage the CSV and PDF show, even one a hair under
