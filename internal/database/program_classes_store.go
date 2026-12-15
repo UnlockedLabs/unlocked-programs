@@ -582,6 +582,9 @@ func (db *DB) GetClassesByInstructor(ctx *models.QueryContext, instructorID int,
 	for _, session := range sessions {
 		sessionClassIDs = append(sessionClassIDs, session.CohortID)
 	}
+	// Once per class: each ID is a bind parameter, and a long range has many sessions.
+	slices.Sort(sessionClassIDs)
+	sessionClassIDs = slices.Compact(sessionClassIDs)
 
 	var classes []models.InstructorClassData
 
@@ -728,19 +731,14 @@ func (db *DB) BulkCancelSessions(ctx *models.QueryContext, req *models.BulkCance
 	}
 	alreadyCancelledCount := len(sessions) - len(toCancel)
 
-	affected := make(map[uint]*models.AffectedClass)
-	var classIDs []uint
+	// Enrollment counts for every class the request may cancel in, read before
+	// the transaction. A session skipped below just leaves its count unused.
+	toCancelClassIDs := make([]uint, 0, len(toCancel))
 	for _, session := range toCancel {
-		class, ok := affected[session.CohortID]
-		if !ok {
-			class = &models.AffectedClass{ClassID: int(session.CohortID), ClassName: session.ClassName}
-			affected[session.CohortID] = class
-			classIDs = append(classIDs, session.CohortID)
-		}
-		class.CancelledSessions++
+		toCancelClassIDs = append(toCancelClassIDs, session.CohortID)
 	}
-
-	countMap, err := db.GetActiveEnrollmentCountsForClasses(ctx, classIDs)
+	slices.Sort(toCancelClassIDs)
+	countMap, err := db.GetActiveEnrollmentCountsForClasses(ctx, slices.Compact(toCancelClassIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -759,35 +757,43 @@ func (db *DB) BulkCancelSessions(ctx *models.QueryContext, req *models.BulkCance
 		}
 	}()
 
+	var cancelled []models.FacilityProgramClassEvent
 	var overrides []models.ProgramClassEventOverride
 	var auditEntries []models.ChangeLogEntry
 	for _, session := range toCancel {
+		// Save and log the session as the Sessions tab does, in local time.
+		// The attendance check and the Audit History read the date straight
+		// from the rule, and an evening session's UTC date is the next day.
+		sessionRrule := fmt.Sprintf("DTSTART;TZID=%s:%s\nRRULE:FREQ=DAILY;COUNT=1",
+			userLocation, session.StartTime.In(userLocation).Format("20060102T150405"))
+
 		if session.IsOverride {
 			// A session with a room change or a substitute, or one moved by
 			// Reschedule, already has an override: cancel it in place, as the
 			// Sessions tab does.
-			if err := tx.Model(&models.ProgramClassEventOverride{}).
-				Where("id = ?", session.OverrideID).
-				Updates(map[string]any{"is_cancelled": true, "reason": req.Reason}).Error; err != nil {
+			result := tx.Model(&models.ProgramClassEventOverride{}).
+				Where("id = ? AND is_cancelled = ?", session.OverrideID, false).
+				Updates(map[string]any{"is_cancelled": true, "reason": req.Reason})
+			if result.Error != nil {
 				tx.Rollback()
-				return nil, newUpdateDBError(err, "event override")
+				return nil, newUpdateDBError(result.Error, "event override")
+			}
+			// The override was removed or cancelled after the calendar was
+			// read, so this request didn't cancel the session.
+			if result.RowsAffected == 0 {
+				continue
 			}
 		} else {
 			overrides = append(overrides, models.ProgramClassEventOverride{
 				EventID:       session.ID,
-				OverrideRrule: fmt.Sprintf("DTSTART:%s\nRRULE:FREQ=DAILY;COUNT=1", session.StartTime.UTC().Format("20060102T150405Z")),
+				OverrideRrule: sessionRrule,
 				Duration:      session.Duration,
 				RoomID:        session.RoomID,
 				IsCancelled:   true,
 				Reason:        StringPtr(req.Reason),
 			})
 		}
-
-		// Log the session the way the Sessions tab does, in local time. The
-		// Audit History reads the date straight from the rule, so the UTC
-		// override rule would show the next day for an evening session.
-		sessionRrule := fmt.Sprintf("DTSTART;TZID=%s:%s\nRRULE:FREQ=DAILY;COUNT=1",
-			userLocation, session.StartTime.In(userLocation).Format("20060102T150405"))
+		cancelled = append(cancelled, session)
 
 		auditEntry := models.NewChangeLogEntry(
 			models.TableNameCohort,
@@ -798,6 +804,18 @@ func (db *DB) BulkCancelSessions(ctx *models.QueryContext, req *models.BulkCance
 			ctx.UserID,
 		)
 		auditEntries = append(auditEntries, *auditEntry)
+	}
+
+	affected := make(map[uint]*models.AffectedClass)
+	var classIDs []uint
+	for _, session := range cancelled {
+		class, ok := affected[session.CohortID]
+		if !ok {
+			class = &models.AffectedClass{ClassID: int(session.CohortID), ClassName: session.ClassName}
+			affected[session.CohortID] = class
+			classIDs = append(classIDs, session.CohortID)
+		}
+		class.CancelledSessions++
 	}
 
 	// Bulk insert overrides with ON CONFLICT DO NOTHING for idempotency (unique partial index on event_id, override_rrule WHERE deleted_at IS NULL).
@@ -822,7 +840,7 @@ func (db *DB) BulkCancelSessions(ctx *models.QueryContext, req *models.BulkCance
 
 	// Clean up as the Sessions tab does: a cancelled session keeps no
 	// attendance, and each class's dates follow its remaining sessions.
-	for _, session := range toCancel {
+	for _, session := range cancelled {
 		sessionDate := session.StartTime.In(userLocation).Format("2006-01-02")
 		if err := deleteEventAttedanceByDate(tx, session.ID, sessionDate); err != nil {
 			tx.Rollback()
@@ -830,7 +848,7 @@ func (db *DB) BulkCancelSessions(ctx *models.QueryContext, req *models.BulkCance
 		}
 	}
 	for _, classID := range classIDs {
-		if err := db.syncClassDateBoundaries(tx, classID); err != nil {
+		if err := db.syncClassDateBoundaries(tx, classID, ctx.Timezone); err != nil {
 			tx.Rollback()
 			return nil, err
 		}
@@ -851,17 +869,17 @@ func (db *DB) BulkCancelSessions(ctx *models.QueryContext, req *models.BulkCance
 
 	var message string
 	if alreadyCancelledCount > 0 {
-		if len(toCancel) == 0 {
+		if len(cancelled) == 0 {
 			message = fmt.Sprintf("All %d sessions in the selected range were already cancelled.", alreadyCancelledCount)
 		} else {
 			message = fmt.Sprintf("Successfully cancelled %d sessions. %d sessions were already cancelled and were skipped.",
-				len(toCancel), alreadyCancelledCount)
+				len(cancelled), alreadyCancelledCount)
 		}
 	}
 
 	response := &models.BulkCancelSessionsResponse{
 		Success:               true,
-		SessionCount:          len(toCancel),
+		SessionCount:          len(cancelled),
 		ClassCount:            len(affectedClasses),
 		StudentCount:          totalStudents,
 		AlreadyCancelledCount: alreadyCancelledCount,

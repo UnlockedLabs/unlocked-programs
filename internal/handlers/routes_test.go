@@ -1214,33 +1214,89 @@ func TestBulkCancelSessionsCleanup(t *testing.T) {
 	require.True(t, class.EndDt.Equal(time.Date(2026, 1, 5, 9, 0, 0, 0, bt.chicago)), "end date %s", class.EndDt)
 }
 
+// TestBulkCancelSessionsAttendanceDate checks that attendance is refused on
+// the day of an evening session bulk cancel cancelled, and still taken on the
+// next day's live session. Older bulk cancels saved the session in UTC, whose
+// date is the next day, so the check reads those in the caller's time zone.
+func TestBulkCancelSessionsAttendanceDate(t *testing.T) {
+	tests := []struct {
+		name   string
+		cancel func(t *testing.T, bt *bulkCancelTest)
+	}{
+		{"bulk_cancel", func(t *testing.T, bt *bulkCancelTest) {
+			bt.bulkCancel(t, "2026-01-21", "2026-01-21")
+
+			var rule string
+			require.NoError(t, bt.srv.store.Model(&models.ProgramClassEventOverride{}).
+				Where("event_id = 4 AND is_cancelled = ?", true).Select("override_rrule").Scan(&rule).Error)
+			require.Equal(t, "DTSTART;TZID=America/Chicago:20260121T190000\nRRULE:FREQ=DAILY;COUNT=1", rule, "saved as the Sessions tab saves it")
+		}},
+		{"older_bulk_cancel_saved_in_utc", func(t *testing.T, bt *bulkCancelTest) {
+			require.NoError(t, bt.srv.store.Create(&models.ProgramClassEventOverride{
+				EventID:       4,
+				OverrideRrule: "DTSTART:20260122T010000Z\nRRULE:FREQ=DAILY;COUNT=1",
+				Duration:      "1h",
+				IsCancelled:   true,
+				Reason:        models.StringPtr("Instructor unavailable"),
+			}).Error)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bt := newBulkCancelTest(t)
+			// Wednesday and Thursday evenings. In UTC, Wednesday's falls on Thursday.
+			bt.addEvent(t, 4, bt.w.instructor.ID, "DTSTART;TZID=America/Chicago:20260107T190000\nRRULE:FREQ=WEEKLY;BYDAY=WE,TH;COUNT=16")
+
+			tt.cancel(t, bt)
+
+			attend := func(date string) routeResponse {
+				return call(t, bt.ts, bt.client, bt.w.claims(bt.w.facAdmin), http.MethodPost, "/api/program-classes/1/events/4/attendance",
+					[]map[string]any{{"user_id": bt.w.resident.ID, "date": date, "attendance_status": "present"}})
+			}
+			resp := attend("2026-01-21")
+			require.Equal(t, http.StatusConflict, resp.status, "cancelled Wednesday: %s", resp.body)
+			resp = attend("2026-01-22")
+			require.Equal(t, http.StatusOK, resp.status, "live Thursday: %s", resp.body)
+		})
+	}
+}
+
 // TestEveningSessionClassDates checks that changing a class's sessions sets
 // its start and end dates to the days of its first and last sessions in the
 // schedule's time zone, when they are in the evening, whose UTC date is the
 // next day. Postgres keeps only the date of the time in its own zone, so the
 // test reads the dates the same way.
 func TestEveningSessionClassDates(t *testing.T) {
+	const (
+		chicagoRule = "DTSTART;TZID=America/Chicago:20260105T190000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=8"
+		// As Reschedule series saves it: TZID=Local, meaning the caller's time
+		// zone, not the server's.
+		localRule = "DTSTART;TZID=Local:20260105T190000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=8"
+	)
 	tests := []struct {
 		name      string
+		rule      string
 		change    func(t *testing.T, bt *bulkCancelTest)
 		wantStart string
 		wantEnd   string
 	}{
-		{"cancel_last_from_sessions_tab", func(t *testing.T, bt *bulkCancelTest) {
+		{"cancel_last_from_sessions_tab", chicagoRule, func(t *testing.T, bt *bulkCancelTest) {
 			bt.changeSession(t, 1, map[string]any{"date": "2026-02-23", "is_cancelled": true, "reason": "Instructor unavailable"})
 		}, "2026-01-05", "2026-02-16"},
-		{"cancel_last_by_bulk_cancel", func(t *testing.T, bt *bulkCancelTest) {
+		{"cancel_last_by_bulk_cancel", chicagoRule, func(t *testing.T, bt *bulkCancelTest) {
 			bt.bulkCancel(t, "2026-02-23", "2026-02-23")
 		}, "2026-01-05", "2026-02-16"},
-		{"move_last_to_a_later_evening", func(t *testing.T, bt *bulkCancelTest) {
+		{"cancel_last_saved_in_local_time", localRule, func(t *testing.T, bt *bulkCancelTest) {
+			bt.bulkCancel(t, "2026-02-23", "2026-02-23")
+		}, "2026-01-05", "2026-02-16"},
+		{"move_last_to_a_later_evening", chicagoRule, func(t *testing.T, bt *bulkCancelTest) {
 			bt.changeSession(t, 1, map[string]any{"date": "2026-02-23", "new_date": "2026-02-24", "new_start_time": "19:00", "new_end_time": "20:00"})
 		}, "2026-01-05", "2026-02-24"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			bt := newBulkCancelTest(t)
-			require.NoError(t, bt.srv.store.Exec(`UPDATE program_class_events SET recurrence_rule = ? WHERE id = 1`,
-				"DTSTART;TZID=America/Chicago:20260105T190000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=8").Error)
+			require.NoError(t, bt.srv.store.Exec(`UPDATE program_class_events SET recurrence_rule = ? WHERE id = 1`, tt.rule).Error)
 
 			tt.change(t, bt)
 
@@ -1251,6 +1307,29 @@ func TestEveningSessionClassDates(t *testing.T) {
 			require.Equal(t, tt.wantEnd, class.EndDt.Format("2006-01-02"), "end date")
 		})
 	}
+}
+
+// TestClassDatesEastOfUTC checks that cancelling a class's last session moves
+// its end date back to the first when the schedule is east of UTC and the
+// first session starts before midnight UTC on its date. Postgres reads start_dt
+// back as midnight UTC, so the test saves it that way.
+func TestClassDatesEastOfUTC(t *testing.T) {
+	bt := newBulkCancelTest(t)
+	// Mondays at 00:30 in Tokyo, which in UTC is Sunday afternoon.
+	require.NoError(t, bt.srv.store.Exec(`UPDATE program_class_events SET recurrence_rule = ? WHERE id = 1`,
+		"DTSTART;TZID=Asia/Tokyo:20260119T003000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=2").Error)
+	require.NoError(t, bt.srv.store.Exec(`UPDATE program_class_cohorts SET start_dt = '2026-01-19', end_dt = '2026-01-26' WHERE id = 1`).Error)
+
+	tokyo := bt.w.claims(bt.w.facAdmin)
+	tokyo.TimeZone = "Asia/Tokyo"
+	resp := call(t, bt.ts, bt.client, tokyo, http.MethodPatch, "/api/program-classes/1/events/1",
+		map[string]any{"date": "2026-01-26", "is_cancelled": true, "reason": "Instructor unavailable"})
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+
+	var class models.ProgramClassCohort
+	require.NoError(t, bt.srv.store.First(&class, 1).Error)
+	require.NotNil(t, class.EndDt)
+	require.Equal(t, "2026-01-19", class.EndDt.Format("2006-01-02"), "end date")
 }
 
 // The class-enrollments DELETE route is gone. It deleted the enrollment whose

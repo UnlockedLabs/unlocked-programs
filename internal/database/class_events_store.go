@@ -320,7 +320,7 @@ func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classI
 		return newDeleteDBError(err, "program class event override")
 	}
 
-	if err := db.syncClassDateBoundaries(trans, uint(classID)); err != nil {
+	if err := db.syncClassDateBoundaries(trans, uint(classID), args.Timezone); err != nil {
 		trans.Rollback()
 		return err
 	}
@@ -484,7 +484,7 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 	}
 
 	if len(overrideEvents) > 0 {
-		if err := db.syncClassDateBoundaries(trans, overrideEvents[0].CohortID); err != nil {
+		if err := db.syncClassDateBoundaries(trans, overrideEvents[0].CohortID, ctx.Timezone); err != nil {
 			trans.Rollback()
 			return err
 		}
@@ -497,7 +497,10 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 	return nil
 }
 
-func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
+// syncClassDateBoundaries moves a class's start and end dates to its first and
+// last remaining sessions. timezone is the facility's, for schedules saved in
+// TZID=Local, as the calendar reads them.
+func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint, timezone string) error {
 	// Boundaries must be derived from all rows, since a class can have multiple.
 	var events []models.ProgramClassEvent
 	if err := trans.Preload("Overrides").Where("cohort_id = ?", classID).Order("created_at ASC").Find(&events).Error; err != nil {
@@ -512,8 +515,10 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 		return newGetRecordsDBError(err, "program class cohort")
 	}
 
-	startBoundary := class.StartDt
-	endBoundary := startBoundary.AddDate(5, 0, 0)
+	// A day early: start_dt is the date in the schedule's own zone, read back as
+	// midnight UTC, so east of UTC the first session can start before it.
+	startBoundary := class.StartDt.AddDate(0, 0, -1)
+	endBoundary := class.StartDt.AddDate(5, 0, 0)
 	if class.EndDt != nil {
 		endBoundary = class.EndDt.AddDate(0, 3, 0)
 	}
@@ -524,7 +529,7 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 
 	for i := range events {
 		event := events[i]
-		rRule, err := event.GetRRule()
+		rRule, err := event.GetRRuleWithTimezone(timezone)
 		if err != nil {
 			return err
 		}
