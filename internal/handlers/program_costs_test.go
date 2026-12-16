@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/UnlockedLabs/unlocked-contracts/users"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // costView is a cost route's answer.
@@ -385,6 +387,42 @@ func TestProgramCostMetrics(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, resp.status, resp.body)
 	resp = call(t, ts, client, dept, http.MethodGet, "/api/programs/1/costs/999/metrics", nil)
 	require.Equal(t, http.StatusNotFound, resp.status, resp.body)
+}
+
+// A class cancelled after the cost metrics read the classes, and before they
+// read the enrollments, still counts the enrollments it had, as it is counted
+// with its capacity. Program 1's North class has 4 residents in January.
+func TestProgramCostClassCancelledWhileMeasured(t *testing.T) {
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	dept := w.claims(w.deptAdmin)
+
+	resp := call(t, ts, client, dept, http.MethodPost, "/api/programs/1/costs", map[string]any{"facility_id": w.north.ID, "pricing_method": "per_seat",
+		"start_date": "2026-01-01", "end_date": "2026-01-31", "seats_purchased": 10, "price_per_seat_cents": 1000})
+	require.Equal(t, http.StatusCreated, resp.status, resp.body)
+	id := costView(t, resp).ID
+
+	// Cancel the class once the classes are read: just before the next query,
+	// of the classes' history. Scan runs as a row query, on the server's
+	// goroutine.
+	var cancelled atomic.Bool
+	require.NoError(t, srv.store.Callback().Row().Before("gorm:row").Register("test:cancel_class", func(db *gorm.DB) {
+		history := db.Statement.TableExpr != nil && strings.HasPrefix(db.Statement.TableExpr.SQL, "program_classes_history")
+		if !history || cancelled.Swap(true) {
+			return
+		}
+		if err := srv.store.Exec(`UPDATE program_class_cohorts SET status = 'Cancelled' WHERE id = 1`).Error; err != nil {
+			t.Error(err)
+		}
+	}))
+
+	resp = call(t, ts, client, dept, http.MethodGet, fmt.Sprintf("/api/programs/1/costs/%d/metrics", id), nil)
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+	require.True(t, cancelled.Load(), "the class was cancelled while measuring")
+	var body resource[models.ProgramCostMetrics]
+	require.NoError(t, json.Unmarshal([]byte(resp.body), &body), resp.body)
+	require.Equal(t, int64(4*27), body.Data.SeatDaysUsed)
+	require.Equal(t, 4, body.Data.Participants)
 }
 
 // costAnswer is a cost route's answer of type T.

@@ -100,8 +100,9 @@ type ProgramCostMetrics struct {
 	// before the period starts.
 	Months []CostMonth `json:"months"`
 	// FacilityShares splits a statewide record between the facilities with a
-	// class running on a day measured, by the seat-days used at each. It is
-	// nil for a facility's own record.
+	// class running on a day measured, by the seat-days used at each, and
+	// lists with a 0 share those where a resident completed in the period after
+	// the classes stopped. It is nil for a facility's own record.
 	FacilityShares []CostFacilityShare `json:"facility_shares"`
 }
 
@@ -306,12 +307,15 @@ func CalculateCostMetrics(cost ProgramCost, today time.Time, classes []CostClass
 	m.ActiveResidents = len(active)
 
 	if cost.FacilityID == nil {
-		// Each facility with a class running on a day measured, by name.
+		// Each facility with a class running on a day measured, by name, and
+		// each where a resident completed in the period after its classes
+		// stopped running. Those used no seat, so their share is 0.
+		participantsOf, completionsOf := countByFacility(participantsAt), countByFacility(completedAt)
 		var shares []CostFacilityShare
 		seen := make(map[uint]bool)
 		for _, cd := range byID {
 			f := cd.class.FacilityID
-			if cd.lo > cd.hi || seen[f] {
+			if (cd.lo > cd.hi && completionsOf[f] == 0) || seen[f] {
 				continue
 			}
 			seen[f] = true
@@ -323,7 +327,6 @@ func CalculateCostMetrics(cost ProgramCost, today time.Time, classes []CostClass
 			}
 			return shares[i].FacilityID < shares[j].FacilityID
 		})
-		participantsOf, completionsOf := countByFacility(participantsAt), countByFacility(completedAt)
 		weights := make([]int64, len(shares))
 		for i, s := range shares {
 			shares[i].Participants = participantsOf[s.FacilityID]

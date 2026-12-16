@@ -214,6 +214,32 @@ func TestCalculateCostMetrics(t *testing.T) {
 				shares: []CostFacilityShare{{FacilityID: north, FacilityName: "North"}}},
 		},
 		{
+			// South's class ended before the period, but a completion there is
+			// dated in it: South is listed with no seat used and a 0 share, so
+			// the facilities' completions add up to the record's.
+			name:  "statewide_completion_after_classes_stopped",
+			cost:  bulk(nil, "2026-01-01", "2026-01-10", 1000),
+			today: "2026-12-01",
+			classes: []CostClass{
+				class(1, north, 5, "2026-01-01", ""),
+				class(2, south, 5, "2025-12-01", "2025-12-31"),
+			},
+			enrollments: join(
+				residents(1, 1, 1, Enrolled, "2026-01-01", ""),
+				[]CostEnrollment{enroll(2, 2, EnrollmentCompleted, "2025-12-01", "2026-01-05")},
+			),
+			want: want{daysInPeriod: 10, daysMeasured: 10, measuredThrough: "2026-01-10", classDays: 10,
+				used: 10, available: 50, utilization: percent(20),
+				costToDate: 1000, unused: ptr(800),
+				participants: 1, completions: 1, perParticipant: ptr(1000), perCompletion: ptr(1000),
+				shares: []CostFacilityShare{
+					{FacilityID: north, FacilityName: "North", SeatDaysUsed: 10, Participants: 1,
+						ShareCents: ptr(1000), CostToDateShareCents: ptr(1000), UnusedSpendShareCents: ptr(800)},
+					{FacilityID: south, FacilityName: "South", Completions: 1,
+						ShareCents: ptr(0), CostToDateShareCents: ptr(0), UnusedSpendShareCents: ptr(0)},
+				}},
+		},
+		{
 			// Completing a class leaves its end date as scheduled: its seats
 			// stop on the day it was completed. The class with no end date
 			// was completed on the 3rd; the one scheduled to end on the 4th

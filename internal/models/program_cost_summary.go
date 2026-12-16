@@ -117,7 +117,7 @@ func measure(f *CostFigures, m ProgramCostMetrics, unused *int64) {
 }
 
 // facilityShare is facility's share of statewide record m, if one of the
-// record's classes ran there.
+// record's classes ran there or a resident completed one there.
 func facilityShare(m ProgramCostMetrics, facility uint) (CostFacilityShare, bool) {
 	for _, s := range m.FacilityShares {
 		if s.FacilityID == facility {

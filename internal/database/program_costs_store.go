@@ -215,7 +215,7 @@ func (db *DB) GetCostUsage(programIDs []uint, facilityID *uint, from, to time.Ti
 		return nil, nil, nil
 	}
 	of := func(q *gorm.DB) *gorm.DB {
-		q = q.Where("c.program_id IN ? AND c.deleted_at IS NULL AND c.status <> ?", programIDs, models.Cancelled)
+		q = q.Where("c.program_id IN ?", programIDs)
 		if facilityID != nil {
 			q = q.Where("c.facility_id = ?", *facilityID)
 		}
@@ -223,7 +223,8 @@ func (db *DB) GetCostUsage(programIDs []uint, facilityID *uint, from, to time.Ti
 	}
 	q := of(db.Table("program_class_cohorts AS c").
 		Select("c.id, c.program_id, c.facility_id, f.name AS facility_name, f.timezone, c.capacity, c.start_dt AS start_date, c.end_dt AS end_date").
-		Joins("JOIN facilities AS f ON f.id = c.facility_id"))
+		Joins("JOIN facilities AS f ON f.id = c.facility_id")).
+		Where("c.deleted_at IS NULL AND c.status <> ?", models.Cancelled)
 	var classes []models.CostClass
 	if err := q.Order("c.id").Scan(&classes).Error; err != nil {
 		return nil, nil, newGetRecordsDBError(err, "program classes")
@@ -231,6 +232,9 @@ func (db *DB) GetCostUsage(programIDs []uint, facilityID *uint, from, to time.Ti
 	if len(classes) == 0 {
 		return classes, nil, nil
 	}
+	// Every class of the programs, cancelled and deleted ones too, so a class
+	// cancelled after the query above still has its enrollments read. Those of
+	// classes it didn't load are left out when measuring.
 	ids := of(db.Table("program_class_cohorts AS c").Select("c.id"))
 
 	// Each change of a Completed class to Completed, oldest first, so the last
