@@ -239,7 +239,7 @@ func (db *DB) UncancelOverride(ctx *models.QueryContext, overrideID uint) error 
 		}).Error
 }
 
-// Soft deletes ProgramClassEventOverride by its ID, removes any associated attendance records, and logs the change.
+// Soft deletes ProgramClassEventOverride by its ID, removes the attendance on its date unless it only restores a cancelled session, and logs the change.
 // If the ProgramClassEventOverride to be deleted has an exiting LinkedOverrideEventID (rescheduled event) that ProgramClassEventOverride is deleted
 func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classID int, undoAppliedFuture bool) error {
 	loc, err := time.LoadLocation(args.Timezone)
@@ -307,15 +307,20 @@ func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classI
 		}
 	}
 
-	eventDate, err = override.GetFormattedOverrideDate("2006-01-02", loc)
-	if err != nil {
-		trans.Rollback()
-		return NewDBError(err, "unable to parse override date")
-	}
-
-	if err := deleteEventAttedanceByDate(trans, override.EventID, *eventDate); err != nil {
-		trans.Rollback()
-		return err
+	// Restoring a cancelled session keeps that date's attendance: only bulk
+	// cancel leaves attendance on a cancelled date, and it keeps it on purpose
+	// (EN-378). Undoing a reschedule moves the session off the date, and a room
+	// or substitute change goes as before, so those still clear it.
+	if !override.IsCancelled || len(eventIDs) > 1 {
+		eventDate, err = override.GetFormattedOverrideDate("2006-01-02", loc)
+		if err != nil {
+			trans.Rollback()
+			return NewDBError(err, "unable to parse override date")
+		}
+		if err := deleteEventAttedanceByDate(trans, override.EventID, *eventDate); err != nil {
+			trans.Rollback()
+			return err
+		}
 	}
 
 	if err := trans.Delete(&models.ProgramClassEventOverride{}, "id IN (?)", eventIDs).Error; err != nil {
