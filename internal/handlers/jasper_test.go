@@ -50,6 +50,18 @@ func TestJasperReports(t *testing.T) {
 			IncludeIncompleteReason: true, IncludeAttendanceRate: true, IncludeEnrollmentDates: true,
 		}},
 		{models.ResidentProfileReport, ResidentProfileReportData{Data: []models.ResidentProfileReportRow{{NameLast: "Doe", NameFirst: "Jane", FacilityName: "North", ProgramName: "GED", ClassName: "Math"}}}},
+		{models.ProgramCostsReport, ProgramCostsReportData{
+			Report: models.ProgramCostReport{
+				AsOf: day,
+				Rows: []models.ProgramCostReportRow{{
+					Program: models.CostReportProgram{Name: "GED"}, Scope: models.CostReportShare, FacilityName: "North",
+					PricingMethod: models.PricingBulk, StartDate: day, EndDate: day.AddDate(1, 0, 0),
+					Figures: models.CostFigures{TotalCents: 100000, CostToDateCents: 5000},
+				}},
+				WithoutCost: []models.CostReportGap{{Program: models.CostReportProgram{Name: "Welding"}, FacilityName: "South"}},
+			},
+			Columns: programCostColumns[:3],
+		}},
 	} {
 		t.Run(string(tc.typ), func(t *testing.T) {
 			req := &models.ReportGenerateRequest{Type: tc.typ, Format: models.FormatPDF, StartDate: day, EndDate: day.AddDate(0, 1, 0), ClassStatus: &status}

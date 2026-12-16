@@ -3,6 +3,7 @@ package handlers
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -611,4 +612,350 @@ func enrollmentCompletionStatus(status string) string {
 	default:
 		return status
 	}
+}
+
+// ---- Program Costs report ----
+
+// costCellKind is what a Program Costs cell holds, which says how Excel
+// formats its number.
+type costCellKind int
+
+const (
+	costText costCellKind = iota
+	costMoney
+	costPercent
+	costCount
+)
+
+// costCell is one cell of the Program Costs export: the text the CSV and PDF
+// show, and the value Excel stores, nil for a blank cell. Excel stores money
+// in dollars and a percent as a fraction, and formats them to read like the
+// text.
+type costCell struct {
+	kind  costCellKind
+	text  string
+	value any
+}
+
+func textCell(s string) costCell {
+	if s == "" {
+		return costCell{kind: costText}
+	}
+	return costCell{kind: costText, text: s, value: s}
+}
+
+// moneyCell is cents as whole dollars, blank when nil.
+func moneyCell(cents *int64) costCell {
+	if cents == nil {
+		return costCell{kind: costMoney}
+	}
+	return costCell{kind: costMoney, text: formatWholeUSD(*cents), value: float64(*cents) / 100}
+}
+
+// percentCell is a percentage, whole, blank when nil. Excel gets the whole
+// percentage too: rounding the exact one itself, it could round a half the
+// other way.
+func percentCell(percent *float64) costCell {
+	if percent == nil {
+		return costCell{kind: costPercent}
+	}
+	whole := math.Round(*percent)
+	return costCell{kind: costPercent, text: strconv.Itoa(int(whole)) + "%", value: whole / 100}
+}
+
+func countCell(n int) costCell {
+	return costCell{kind: costCount, text: strconv.Itoa(n), value: n}
+}
+
+// programCostColumn is a column of the Program Costs export. key is how a
+// request names it.
+type programCostColumn struct {
+	key    string
+	header string
+}
+
+// programCostColumns are every column of the Program Costs export, in order.
+var programCostColumns = []programCostColumn{
+	{"program_name", "Program Name"},
+	{"program_type", "Program Type"},
+	{"funding_type", "Funding Type"},
+	{"facility", "Facility"},
+	{"pricing_method", "Pricing Method"},
+	{"period_start", "Period Start"},
+	{"period_end", "Period End"},
+	{"total_cost", "Total Cost"},
+	{"cost_to_date", "Cost to Date"},
+	{"avg_utilization", "Avg Utilization (Period)"},
+	{"unused_spend", "Unused Spend"},
+	{"participants_served", "Participants Served"},
+	{"completions", "Completions"},
+	{"cost_per_participant", "Cost per Participant Served"},
+	{"cost_per_completion", "Cost per Completion"},
+	{"as_of", "As Of"},
+}
+
+// programCostCell is row's cell in the column key, as of asOf.
+func programCostCell(key string, row models.ProgramCostReportRow, asOf time.Time) costCell {
+	f := row.Figures
+	switch key {
+	case "program_name":
+		return textCell(row.Program.Name)
+	case "program_type":
+		return textCell(programTypeNames(row.Program.ProgramTypes))
+	case "funding_type":
+		return textCell(row.Program.FundingType.HumanReadable())
+	case "facility":
+		return textCell(costRowFacility(row))
+	case "pricing_method":
+		return textCell(pricingMethodLabel(row.PricingMethod))
+	case "period_start":
+		return textCell(row.StartDate.Format(models.CostDateFormat))
+	case "period_end":
+		return textCell(row.EndDate.Format(models.CostDateFormat))
+	case "total_cost":
+		return moneyCell(&f.TotalCents)
+	case "cost_to_date":
+		return moneyCell(&f.CostToDateCents)
+	case "avg_utilization":
+		return percentCell(f.AverageUtilization)
+	case "unused_spend":
+		return moneyCell(f.UnusedSpendCents)
+	case "participants_served":
+		return countCell(f.Participants)
+	case "completions":
+		return countCell(f.Completions)
+	case "cost_per_participant":
+		return moneyCell(f.CostPerParticipantCents)
+	case "cost_per_completion":
+		return moneyCell(f.CostPerCompletionCents)
+	case "as_of":
+		return textCell(asOf.Format(models.CostDateFormat))
+	default:
+		return textCell("")
+	}
+}
+
+// programCostColumnsFor is the columns keys names, in the export's order, or
+// every column when keys is empty. An unknown key is an error.
+func programCostColumnsFor(keys []string) ([]programCostColumn, error) {
+	if len(keys) == 0 {
+		return programCostColumns, nil
+	}
+	for _, k := range keys {
+		if !slices.ContainsFunc(programCostColumns, func(c programCostColumn) bool { return c.key == k }) {
+			return nil, fmt.Errorf("unknown column %q", k)
+		}
+	}
+	var columns []programCostColumn
+	for _, c := range programCostColumns {
+		if slices.Contains(keys, c.key) {
+			columns = append(columns, c)
+		}
+	}
+	return columns, nil
+}
+
+// programCostGapHeaders are the columns of the programs without a cost record.
+var programCostGapHeaders = []string{"Program Name", "Program Type", "Funding Type", "Facility", "Note"}
+
+// programCostNotes explain the Program Costs export's figures to a reader
+// without the app.
+var programCostNotes = []string{
+	"One row per cost record. A statewide record has a row for each facility it covers, with that facility's share of the cost, " +
+		"split by the seat-days used there; its utilization is the whole record's. Until a seat is used it can't be split, so it has one Statewide row.",
+	"Cost to Date is the total cost prorated to the As Of date, or the whole cost once the period has ended. " +
+		"Unused Spend is the part of the cost to date that paid for seats no one used.",
+	"Avg Utilization (Period) and Unused Spend are blank when they can't be measured: no class has run in the period, " +
+		"a class has no capacity, or the period hasn't started. Cost per Participant Served and Cost per Completion divide " +
+		"the total cost, and are blank with no participants or completions.",
+}
+
+// ProgramCostsReportData is the Program Costs export with the columns asked
+// for.
+type ProgramCostsReportData struct {
+	Report  models.ProgramCostReport
+	Columns []programCostColumn
+}
+
+func (r ProgramCostsReportData) Len() int {
+	return len(r.Report.Rows)
+}
+
+func (r ProgramCostsReportData) headers() []string {
+	headers := make([]string, 0, len(r.Columns))
+	for _, c := range r.Columns {
+		headers = append(headers, c.header)
+	}
+	return headers
+}
+
+func (r ProgramCostsReportData) cells(row models.ProgramCostReportRow) []costCell {
+	cells := make([]costCell, 0, len(r.Columns))
+	for _, c := range r.Columns {
+		cells = append(cells, programCostCell(c.key, row, r.Report.AsOf))
+	}
+	return cells
+}
+
+func (r ProgramCostsReportData) gapRows() [][]string {
+	rows := make([][]string, 0, len(r.Report.WithoutCost))
+	for _, g := range r.Report.WithoutCost {
+		rows = append(rows, []string{
+			g.Program.Name,
+			programTypeNames(g.Program.ProgramTypes),
+			g.Program.FundingType.HumanReadable(),
+			g.FacilityName,
+			"No cost record",
+		})
+	}
+	return rows
+}
+
+// ToCSV is the records, then the programs without a cost record when there
+// are any, then the notes, each after a blank line.
+func (r ProgramCostsReportData) ToCSV() ([][]string, error) {
+	csvData := [][]string{r.headers()}
+	for _, row := range r.Report.Rows {
+		values := []string{}
+		for _, c := range r.cells(row) {
+			values = append(values, c.text)
+		}
+		csvData = append(csvData, values)
+	}
+	if gaps := r.gapRows(); len(gaps) > 0 {
+		csvData = append(csvData, []string{}, []string{"Programs without a cost record"}, programCostGapHeaders)
+		csvData = append(csvData, gaps...)
+	}
+	csvData = append(csvData, []string{}, []string{"Notes"})
+	for _, note := range programCostNotes {
+		csvData = append(csvData, []string{note})
+	}
+	return csvData, nil
+}
+
+//nolint:errcheck // Excel cell setting errors are unlikely and checked at sheet creation
+func (r ProgramCostsReportData) ToExcel() (*excelize.File, error) {
+	f := excelize.NewFile()
+	sheetName := "Program Costs"
+	index, err := f.NewSheet(sheetName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Excel sheet: %w", err)
+	}
+	f.SetActiveSheet(index)
+	moneyFormat := "$#,##0"
+	money, err := f.NewStyle(&excelize.Style{CustomNumFmt: &moneyFormat})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Excel money style: %w", err)
+	}
+	// Built-in format 9 is 0%.
+	percent, err := f.NewStyle(&excelize.Style{NumFmt: 9})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Excel percent style: %w", err)
+	}
+
+	for i, header := range r.headers() {
+		f.SetCellValue(sheetName, fmt.Sprintf("%s1", excelColumnName(i)), header)
+	}
+	for i, row := range r.Report.Rows {
+		for j, c := range r.cells(row) {
+			if c.value == nil {
+				continue
+			}
+			cell := fmt.Sprintf("%s%d", excelColumnName(j), i+2)
+			f.SetCellValue(sheetName, cell, c.value)
+			switch c.kind {
+			case costMoney:
+				f.SetCellStyle(sheetName, cell, cell, money)
+			case costPercent:
+				f.SetCellStyle(sheetName, cell, cell, percent)
+			}
+		}
+	}
+
+	next := len(r.Report.Rows) + 3 // one blank spacer row after the records
+	if gaps := r.gapRows(); len(gaps) > 0 {
+		f.SetCellValue(sheetName, fmt.Sprintf("A%d", next), "Programs without a cost record")
+		for i, header := range programCostGapHeaders {
+			f.SetCellValue(sheetName, fmt.Sprintf("%s%d", excelColumnName(i), next+1), header)
+		}
+		for k, gap := range gaps {
+			for j, val := range gap {
+				f.SetCellValue(sheetName, fmt.Sprintf("%s%d", excelColumnName(j), next+2+k), val)
+			}
+		}
+		next += len(gaps) + 3
+	}
+	f.SetCellValue(sheetName, fmt.Sprintf("A%d", next), "Notes")
+	for k, note := range programCostNotes {
+		f.SetCellValue(sheetName, fmt.Sprintf("A%d", next+1+k), note)
+	}
+
+	return f, nil
+}
+
+// ToPDF hands the template every column of each record, and which ones to
+// show, as "|key|key|", so its fixed columns stay in place.
+func (r ProgramCostsReportData) ToPDF() (pdfReport, error) {
+	all := ProgramCostsReportData{Report: r.Report, Columns: programCostColumns}
+	tableData := make([][]string, len(r.Report.Rows))
+	for i, row := range r.Report.Rows {
+		for _, c := range all.cells(row) {
+			tableData[i] = append(tableData[i], c.text)
+		}
+	}
+	shown := "|"
+	for _, c := range r.Columns {
+		shown += c.key + "|"
+	}
+
+	return pdfReport{
+		Title:   "Program Costs",
+		Rows:    tableData,
+		SubRows: r.gapRows(),
+		Params: map[string]string{
+			"Columns": shown,
+			"Notes":   strings.Join(programCostNotes, "\n\n"),
+		},
+	}, nil
+}
+
+// costRowFacility is a Program Costs row's facility, saying when it's a
+// share of a statewide record or a whole one.
+func costRowFacility(row models.ProgramCostReportRow) string {
+	switch row.Scope {
+	case models.CostReportShare:
+		return row.FacilityName + " (statewide share)"
+	case models.CostReportUnsplit:
+		if row.Ended {
+			return "Statewide (no seat was used)"
+		}
+		return "Statewide (not split yet)"
+	default:
+		return row.FacilityName
+	}
+}
+
+func pricingMethodLabel(method models.PricingMethod) string {
+	if method == models.PricingPerSeat {
+		return "Per seat"
+	}
+	return "Bulk"
+}
+
+func programTypeNames(types []models.ProgType) string {
+	names := make([]string, 0, len(types))
+	for _, t := range types {
+		names = append(names, t.HumanReadable())
+	}
+	return strings.Join(names, ", ")
+}
+
+// formatWholeUSD is cents, never negative, as whole dollars, such as
+// $18,000.
+func formatWholeUSD(cents int64) string {
+	s := strconv.FormatInt((cents+50)/100, 10)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return "$" + s
 }

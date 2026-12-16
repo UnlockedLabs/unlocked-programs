@@ -20,8 +20,9 @@ import (
 // institutions, admins and residents: rooms, 7 programs offered at every
 // institution, their classes and weekly sessions, each cohort taught by one of
 // the institution's admins, and each resident's enrollments, completions and
-// attendance. It moved from core's dev seeder (`make seed`), which runs it
-// after adding core's facilities and users. A failed run adds nothing.
+// attendance, then the cost demo (see costDemos). It moved from core's dev
+// seeder (`make seed`), which runs it after adding core's facilities and
+// users. A failed run adds nothing.
 func (db *DB) SeedDev(ctx context.Context) error {
 	if err := seedDev(ctx, db.DB, time.Now()); err != nil {
 		return err
@@ -143,7 +144,9 @@ func seedDev(ctx context.Context, db *gorm.DB, now time.Time) error {
 			adminEmail = firstAdminEmail
 		}
 
-		cohorts, err := seedClasses(tx, facilities, instructors, now)
+		// The sample classes and the cost demo book their slots in one week.
+		week := newSampleWeek()
+		cohorts, err := seedClasses(tx, facilities, instructors, week, now)
 		if err != nil {
 			return err
 		}
@@ -183,7 +186,7 @@ func seedDev(ctx context.Context, db *gorm.DB, now time.Time) error {
 				}
 			}
 		}
-		return nil
+		return seedCostDemo(tx, facilities, residents, instructors, week, adminEmail, now)
 	})
 }
 
@@ -191,8 +194,8 @@ func seedDev(ctx context.Context, db *gorm.DB, now time.Time) error {
 // institution, each with a program type, a credit type and up to 3 classes per
 // institution, 1 to 3 cohorts per class, and the cohorts' weekly sessions. The
 // cohorts are Completed, Active and Scheduled in turn. instructors is each
-// institution's admins.
-func seedClasses(tx *gorm.DB, facilities []models.Facility, instructors map[uint][]uint, now time.Time) ([]models.ProgramClassCohort, error) {
+// institution's admins, and week the slots already booked.
+func seedClasses(tx *gorm.DB, facilities []models.Facility, instructors map[uint][]uint, week *sampleWeek, now time.Time) ([]models.ProgramClassCohort, error) {
 	rooms := make(map[uint][]models.Room, len(facilities))
 	for _, f := range facilities {
 		for _, name := range sampleRoomNames {
@@ -202,7 +205,6 @@ func seedClasses(tx *gorm.DB, facilities []models.Facility, instructors map[uint
 			return nil, fmt.Errorf("create rooms for facility %d: %w", f.ID, err)
 		}
 	}
-	week := newSampleWeek()
 	var cohorts []models.ProgramClassCohort
 	for _, i := range rand.Perm(len(samplePrograms))[:7] {
 		sample := samplePrograms[i]
@@ -483,29 +485,40 @@ func seedEnrollments(tx *gorm.DB, user devUser, cohorts []models.ProgramClassCoh
 		if enrollment.EnrollmentStatus != models.EnrollmentCompleted {
 			continue
 		}
-		creditType, err := classCreditType(tx, cohort.ClassID, cohort.ProgramID)
-		if err != nil {
+		owner := sampleProgramOwners[rand.Intn(len(sampleProgramOwners))]
+		if err := seedCompletion(tx, user.ID, cohort, facilityName, owner, adminEmail, *enrollment.EnrolledAt, time.Time{}); err != nil {
 			return nil, err
-		}
-		completion := models.ClassCompletion{
-			UserID:        user.ID,
-			CohortID:      &cohort.ID,
-			ClassID:       &cohort.ClassID,
-			ProgramID:     &cohort.ProgramID,
-			ProgramName:   cohort.ClassName,
-			FacilityName:  facilityName,
-			ProgramOwner:  sampleProgramOwners[rand.Intn(len(sampleProgramOwners))],
-			ClassName:     cohort.ClassName,
-			CreditType:    string(creditType),
-			AdminEmail:    adminEmail,
-			CohortStartDt: cohort.StartDt,
-			EnrolledOnDt:  *enrollment.EnrolledAt,
-		}
-		if err := tx.Create(&completion).Error; err != nil {
-			return nil, fmt.Errorf("create completion for user %d in cohort %d: %w", user.ID, cohort.ID, err)
 		}
 	}
 	return enrollments, nil
+}
+
+// seedCompletion records that the user completed cohort at completedAt, or
+// now when it's zero, with the class's credit type.
+func seedCompletion(tx *gorm.DB, userID uint, cohort models.ProgramClassCohort, facilityName, programOwner, adminEmail string, enrolledOn, completedAt time.Time) error {
+	creditType, err := classCreditType(tx, cohort.ClassID, cohort.ProgramID)
+	if err != nil {
+		return err
+	}
+	completion := models.ClassCompletion{
+		UserID:        userID,
+		CohortID:      &cohort.ID,
+		ClassID:       &cohort.ClassID,
+		ProgramID:     &cohort.ProgramID,
+		ProgramName:   cohort.ClassName,
+		FacilityName:  facilityName,
+		ProgramOwner:  programOwner,
+		ClassName:     cohort.ClassName,
+		CreditType:    string(creditType),
+		AdminEmail:    adminEmail,
+		CohortStartDt: cohort.StartDt,
+		EnrolledOnDt:  enrolledOn,
+	}
+	completion.CreatedAt = completedAt
+	if err := tx.Create(&completion).Error; err != nil {
+		return fmt.Errorf("create completion for user %d in cohort %d: %w", userID, cohort.ID, err)
+	}
+	return nil
 }
 
 // classCreditType is the class's own credit type, else its program's, else

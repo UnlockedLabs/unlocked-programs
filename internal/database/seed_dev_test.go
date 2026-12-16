@@ -1,6 +1,8 @@
 package database
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -17,7 +19,7 @@ import (
 // Completed, Active and Scheduled, each cohort is taught by an active admin
 // at its institution, no room or instructor is booked twice in the same weekly
 // slot, and attendance is only for sessions held while the resident was
-// enrolled.
+// enrolled. The cost demo's programs have every state of the cost views.
 func TestSeedDev(t *testing.T) {
 	db := testutil.NewDB(t)
 	count := func(model any) int64 {
@@ -40,9 +42,22 @@ func TestSeedDev(t *testing.T) {
 		{Username: "gone", Email: "gone@x", Role: users.Student, FacilityID: facilities[1].ID},
 		{Username: "system_batch", Email: "batch@x", Role: users.SystemAdmin, FacilityID: facilities[0].ID},
 	}
+	// Enough residents for the cost demo's classes: 8 at BCF and 5 at
+	// Potosi.
+	for i := range 11 {
+		at := facilities[0].ID
+		if i >= 7 {
+			at = facilities[1].ID
+		}
+		name := fmt.Sprintf("resident%d", i)
+		people = append(people, models.User{Username: name, Email: name + "@x", Role: users.Student, FacilityID: at})
+	}
 	require.NoError(t, db.Create(&people).Error)
 	require.NoError(t, db.Delete(&people[3]).Error)
 	residentFacility := map[uint]uint{people[1].ID: facilities[0].ID, people[2].ID: facilities[1].ID}
+	for _, p := range people[5:] {
+		residentFacility[p.ID] = p.FacilityID
+	}
 	batchUserID := people[4].ID
 
 	require.ErrorContains(t, seedDev(t.Context(), db, time.Now()), "no admin at BCF")
@@ -74,15 +89,26 @@ func TestSeedDev(t *testing.T) {
 	assert.Equal(t, int64(16), count(&models.Room{}), "8 rooms per institution")
 	var programs []models.Program
 	require.NoError(t, db.Find(&programs).Error)
-	assert.Len(t, programs, 7)
+	assert.Len(t, programs, 7+len(costDemos))
+	demo := map[string]bool{}
+	for _, d := range costDemos {
+		demo[d.name] = true
+	}
 	names := map[string]bool{}
+	var sampleIDs []uint
 	for _, p := range programs {
 		assert.False(t, names[p.Name], "program %q once", p.Name)
 		names[p.Name] = true
 		require.NotNil(t, p.CreateUserID)
 		assert.Equal(t, batchUserID, *p.CreateUserID, "made by system_batch")
+		if !demo[p.Name] {
+			sampleIDs = append(sampleIDs, p.ID)
+		}
 	}
-	assert.Equal(t, int64(14), count(&models.FacilitiesPrograms{}), "every program at every institution")
+	require.Len(t, sampleIDs, 7)
+	var offered int64
+	require.NoError(t, db.Model(&models.FacilitiesPrograms{}).Where("program_id IN ?", sampleIDs).Count(&offered).Error)
+	assert.Equal(t, int64(14), offered, "every sample program at every institution")
 
 	var cohorts []models.ProgramClassCohort
 	require.NoError(t, db.Find(&cohorts).Error)
@@ -124,11 +150,6 @@ func TestSeedDev(t *testing.T) {
 		cohort := cohortsByID[e.CohortID]
 		assert.Equal(t, facilityID, cohort.FacilityID, "enrollment %d is at the resident's facility", e.ID)
 		assert.Equal(t, cohort.ClassID, e.ClassID, "enrollment %d has its cohort's class", e.ID)
-		if classesPerUser[e.UserID] == nil {
-			classesPerUser[e.UserID] = map[uint]bool{}
-		}
-		assert.False(t, classesPerUser[e.UserID][e.ClassID], "user %d is in class %d once", e.UserID, e.ClassID)
-		classesPerUser[e.UserID][e.ClassID] = true
 		if e.EnrollmentStatus == models.EnrollmentCompleted {
 			completed++
 		}
@@ -145,9 +166,17 @@ func TestSeedDev(t *testing.T) {
 			assert.NotEqual(t, models.Enrolled, e.EnrollmentStatus, "enrollment %d in a class that has ended", e.ID)
 			assert.NotNil(t, e.EnrollmentEndedAt, "enrollment %d in a class that has ended", e.ID)
 		}
+		if !slices.Contains(sampleIDs, cohort.ProgramID) {
+			continue
+		}
+		if classesPerUser[e.UserID] == nil {
+			classesPerUser[e.UserID] = map[uint]bool{}
+		}
+		assert.False(t, classesPerUser[e.UserID][e.ClassID], "user %d is in class %d once", e.UserID, e.ClassID)
+		classesPerUser[e.UserID][e.ClassID] = true
 	}
 	for userID, classes := range classesPerUser {
-		assert.LessOrEqual(t, len(classes), 4, "user %d has at most 4 enrollments", userID)
+		assert.LessOrEqual(t, len(classes), 4, "user %d has at most 4 sample enrollments", userID)
 	}
 
 	var completions []models.ClassCompletion
@@ -228,6 +257,93 @@ func TestSeedDev(t *testing.T) {
 		}
 	}
 
+	checkCostDemo(t, NewDB(db), now)
+}
+
+// checkCostDemo checks the seeded cost demo through the Program Costs export,
+// as of now: BCF has the most residents, so it is the first demo facility.
+func checkCostDemo(t *testing.T, store *DB, now time.Time) {
+	t.Helper()
+	programs, err := store.GetCostReportPrograms(nil, nil)
+	require.NoError(t, err)
+	var ids []uint
+	for _, p := range programs {
+		ids = append(ids, p.ID)
+	}
+	offers, err := store.GetCostReportOffers(ids, nil)
+	require.NoError(t, err)
+	costs, err := store.GetCostReportRecords(ids, nil)
+	require.NoError(t, err)
+	records := make([]models.ProgramCost, 0, len(costs))
+	for _, c := range costs {
+		records = append(records, c.ProgramCost)
+	}
+	from, to := models.CostUsageWindow(records...)
+	classes, enrollments, err := store.GetCostUsage(ids, nil, from, to)
+	require.NoError(t, err)
+	report := models.BuildProgramCostReport(programs, offers, costs, nil, models.DateOf(now), models.NewCostUsage(classes, enrollments))
+
+	type row struct {
+		program  string
+		scope    models.CostReportScope
+		facility string
+		ended    bool
+	}
+	var rows []row
+	figures := map[string]models.CostFigures{}
+	for _, r := range report.Rows {
+		rows = append(rows, row{r.Program.Name, r.Scope, r.FacilityName, r.Ended})
+		figures[fmt.Sprintf("%s %s %t", r.Program.Name, r.FacilityName, r.Ended)] = r.Figures
+	}
+	assert.Equal(t, []row{
+		{"Adult Basic Education", models.CostReportShare, "BCF", false},
+		{"Adult Basic Education", models.CostReportShare, "Potosi", false},
+		{"Barbering", models.CostReportFacility, "Potosi", false},
+		{"Creative Writing", models.CostReportFacility, "BCF", true},
+		{"Creative Writing", models.CostReportFacility, "BCF", false},
+		{"Horticulture", models.CostReportUnsplit, "", false},
+		{"Peer Recovery Coaching", models.CostReportFacility, "BCF", false},
+		{"Reentry Planning", models.CostReportUnsplit, "", true},
+		{"Reentry Planning", models.CostReportUnsplit, "", false},
+		{"Restorative Justice", models.CostReportFacility, "BCF", true},
+		{"Welding Certification", models.CostReportFacility, "BCF", true},
+		{"Welding Certification", models.CostReportFacility, "BCF", false},
+	}, rows)
+
+	// The statewide record is split by the seats used at each facility.
+	bcf, potosi := figures["Adult Basic Education BCF false"], figures["Adult Basic Education Potosi false"]
+	assert.Equal(t, 7, bcf.Participants)
+	assert.Equal(t, 4, potosi.Participants)
+	assert.Equal(t, int64(4800000), bcf.TotalCents+potosi.TotalCents)
+	assert.Greater(t, bcf.TotalCents, potosi.TotalCents)
+	// A class with no capacity: utilization can't be worked out.
+	assert.Nil(t, figures["Barbering Potosi false"].AverageUtilization)
+	assert.Equal(t, 4, figures["Barbering Potosi false"].Participants)
+	// More residents than seats purchased.
+	require.NotNil(t, figures["Peer Recovery Coaching BCF false"].AverageUtilization)
+	assert.InDelta(t, 100, *figures["Peer Recovery Coaching BCF false"].AverageUtilization, 0.001)
+	// No class has run: nothing to measure.
+	assert.Nil(t, figures["Reentry Planning  false"].AverageUtilization)
+	assert.Positive(t, figures["Reentry Planning  false"].CostToDateCents)
+	// Upcoming.
+	assert.Zero(t, figures["Horticulture  false"].CostToDateCents)
+	// Ended, with completions.
+	assert.Equal(t, 4, figures["Welding Certification BCF true"].Completions)
+	assert.Equal(t, 6, figures["Welding Certification BCF true"].Participants)
+	assert.Equal(t, 5, figures["Restorative Justice BCF true"].Completions)
+	assert.Equal(t, 4, figures["Creative Writing BCF true"].Completions)
+	assert.Equal(t, int64(450000), figures["Creative Writing BCF true"].CostToDateCents)
+	// The current Welding record is per seat and measured.
+	require.NotNil(t, figures["Welding Certification BCF false"].AverageUtilization)
+	assert.Equal(t, int64(12*150000), figures["Welding Certification BCF false"].TotalCents)
+
+	var gaps []string
+	for _, g := range report.WithoutCost {
+		if slices.ContainsFunc(costDemos, func(d costDemo) bool { return d.name == g.Program.Name }) {
+			gaps = append(gaps, g.Program.Name+" at "+g.FacilityName)
+		}
+	}
+	assert.Equal(t, []string{"Music Therapy at BCF", "Music Therapy at Potosi", "Welding Certification at Potosi"}, gaps)
 }
 
 // book finds the one free hour left in a full week, however unlikely a random

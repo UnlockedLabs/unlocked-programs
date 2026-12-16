@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/UnlockedLabs/unlocked-contracts/identity"
+	"github.com/UnlockedLabs/unlocked-programs/internal/database"
 	"github.com/UnlockedLabs/unlocked-programs/internal/models"
 )
 
@@ -119,7 +120,7 @@ func (srv *server) handleShowProgramCostSummary(w http.ResponseWriter, r *http.R
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
-	usage, err := srv.costUsage(costs)
+	usage, err := costUsage(srv.store, costs)
 	if err != nil {
 		return err
 	}
@@ -145,7 +146,7 @@ func (srv *server) handleIndexProgramCostComparison(w http.ResponseWriter, r *ht
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
-	usage, err := srv.costUsage(costs)
+	usage, err := costUsage(srv.store, costs)
 	if err != nil {
 		return err
 	}
@@ -154,13 +155,13 @@ func (srv *server) handleIndexProgramCostComparison(w http.ResponseWriter, r *ht
 
 // costUsage is the classes and enrollments costs are measured from, at every
 // facility, so a statewide record can be split between them.
-func (srv *server) costUsage(costs []models.ProgramCostView) (models.CostUsage, error) {
+func costUsage(store *database.DB, costs []models.ProgramCostView) (models.CostUsage, error) {
 	records := make([]models.ProgramCost, 0, len(costs))
 	for _, c := range costs {
 		records = append(records, c.ProgramCost)
 	}
 	from, to := models.CostUsageWindow(records...)
-	classes, enrollments, err := srv.store.GetCostUsage(costProgramIDs(costs), nil, from, to)
+	classes, enrollments, err := store.GetCostUsage(costProgramIDs(costs), nil, from, to)
 	if err != nil {
 		return models.CostUsage{}, newDatabaseServiceError(err)
 	}
