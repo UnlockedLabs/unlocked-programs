@@ -239,9 +239,13 @@ func (db *DB) UncancelOverride(ctx *models.QueryContext, overrideID uint) error 
 		}).Error
 }
 
-// Soft deletes ProgramClassEventOverride by its ID, removes any associated attendance records, and logs the change.
+// Soft deletes ProgramClassEventOverride by its ID, removes the attendance on its date unless it only restores a cancelled session, and logs the change.
 // If the ProgramClassEventOverride to be deleted has an exiting LinkedOverrideEventID (rescheduled event) that ProgramClassEventOverride is deleted
 func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classID int, undoAppliedFuture bool) error {
+	loc, err := time.LoadLocation(args.Timezone)
+	if err != nil {
+		return NewDBError(err, "failed to load timezone")
+	}
 	trans := db.WithContext(args.Ctx).Begin()
 	if trans.Error != nil {
 		return NewDBError(trans.Error, "unable to start the database transaction")
@@ -252,7 +256,6 @@ func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classI
 		eventDate      *string
 		eventIDs       = make([]uint, 0, 1)
 		override       models.ProgramClassEventOverride
-		err            error
 	)
 
 	if err := trans.Model(&models.ProgramClassEventOverride{}).Where("id = ?", eventID).Find(&override).Error; err != nil {
@@ -304,15 +307,20 @@ func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classI
 		}
 	}
 
-	eventDate, err = override.GetFormattedOverrideDate("2006-01-02")
-	if err != nil {
-		trans.Rollback()
-		return NewDBError(err, "unable to parse override date")
-	}
-
-	if err := deleteEventAttedanceByDate(trans, override.EventID, *eventDate); err != nil {
-		trans.Rollback()
-		return err
+	// Restoring a cancelled session keeps that date's attendance: only bulk
+	// cancel leaves attendance on a cancelled date, and it keeps it on purpose
+	// (EN-378). Undoing a reschedule moves the session off the date, and a room
+	// or substitute change goes as before, so those still clear it.
+	if !override.IsCancelled || len(eventIDs) > 1 {
+		eventDate, err = override.GetFormattedOverrideDate("2006-01-02", loc)
+		if err != nil {
+			trans.Rollback()
+			return NewDBError(err, "unable to parse override date")
+		}
+		if err := deleteEventAttedanceByDate(trans, override.EventID, *eventDate); err != nil {
+			trans.Rollback()
+			return err
+		}
 	}
 
 	if err := trans.Delete(&models.ProgramClassEventOverride{}, "id IN (?)", eventIDs).Error; err != nil {
@@ -320,7 +328,7 @@ func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classI
 		return newDeleteDBError(err, "program class event override")
 	}
 
-	if err := db.syncClassDateBoundaries(trans, uint(classID)); err != nil {
+	if err := db.syncClassDateBoundaries(trans, uint(classID), args.Timezone); err != nil {
 		trans.Rollback()
 		return err
 	}
@@ -343,6 +351,10 @@ func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classI
 // - Deletes attendance records for events that have been rescheduled or cancelled.
 // - Logs a single change
 func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*models.ProgramClassEventOverride) error {
+	loc, err := time.LoadLocation(ctx.Timezone)
+	if err != nil {
+		return NewDBError(err, "failed to load timezone")
+	}
 	trans := db.WithContext(ctx.Ctx).Begin() //only need to pass context here, it will be used/shared within the transaction
 	if trans.Error != nil {
 		return NewDBError(trans.Error, "unable to start the database transaction")
@@ -351,7 +363,6 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 	var (
 		changeLogEntry   *models.ChangeLogEntry
 		eventDate        *string
-		err              error
 		linkedOverrideID *uint
 		isOverrideUpdate bool
 	)
@@ -437,7 +448,7 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 		if !overrideEvent.IsCancelled && overrideEvent.InstructorID != nil {
 			var instructor models.User
 			if err := trans.Select("name_first", "name_last").First(&instructor, *overrideEvent.InstructorID).Error; err == nil {
-				eventDate, _ := overrideEvent.GetFormattedOverrideDate("1/02/2006")
+				eventDate, _ := overrideEvent.GetFormattedOverrideDate("1/02/2006", loc)
 				summary := instructor.NameFirst + " " + instructor.NameLast + " on " + *eventDate
 				changeLogEntry.FieldName = "event_substitute_instructor"
 				changeLogEntry.ParentRefID = overrideEvent.CohortID
@@ -447,7 +458,7 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 		if !overrideEvent.IsCancelled && overrideEvent.RoomID != nil && len(overrideEvents) == 1 {
 			var room models.Room
 			if err := trans.Select("name").First(&room, *overrideEvent.RoomID).Error; err == nil {
-				eventDate, _ := overrideEvent.GetFormattedOverrideDate("1/02/2006")
+				eventDate, _ := overrideEvent.GetFormattedOverrideDate("1/02/2006", loc)
 				summary := room.Name + " on " + *eventDate
 				changeLogEntry.FieldName = "event_room_changed"
 				changeLogEntry.ParentRefID = overrideEvent.CohortID
@@ -455,7 +466,7 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 			}
 		}
 		if overrideEvent.IsCancelled || isOverrideUpdate { //delete attendance
-			eventDate, err = overrideEvent.GetFormattedOverrideDate("2006-01-02")
+			eventDate, err = overrideEvent.GetFormattedOverrideDate("2006-01-02", loc)
 			if err != nil {
 				trans.Rollback()
 				return NewDBError(err, "unable to parse override date")
@@ -484,7 +495,7 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 	}
 
 	if len(overrideEvents) > 0 {
-		if err := db.syncClassDateBoundaries(trans, overrideEvents[0].CohortID); err != nil {
+		if err := db.syncClassDateBoundaries(trans, overrideEvents[0].CohortID, ctx.Timezone); err != nil {
 			trans.Rollback()
 			return err
 		}
@@ -497,7 +508,10 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 	return nil
 }
 
-func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
+// syncClassDateBoundaries moves a class's start and end dates to its first and
+// last remaining sessions. timezone is the facility's, for schedules saved in
+// TZID=Local, as the calendar reads them.
+func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint, timezone string) error {
 	// Boundaries must be derived from all rows, since a class can have multiple.
 	var events []models.ProgramClassEvent
 	if err := trans.Preload("Overrides").Where("cohort_id = ?", classID).Order("created_at ASC").Find(&events).Error; err != nil {
@@ -512,8 +526,10 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 		return newGetRecordsDBError(err, "program class cohort")
 	}
 
-	startBoundary := class.StartDt
-	endBoundary := startBoundary.AddDate(5, 0, 0)
+	// A day early: start_dt is the date in the schedule's own zone, read back as
+	// midnight UTC, so east of UTC the first session can start before it.
+	startBoundary := class.StartDt.AddDate(0, 0, -1)
+	endBoundary := class.StartDt.AddDate(5, 0, 0)
 	if class.EndDt != nil {
 		endBoundary = class.EndDt.AddDate(0, 3, 0)
 	}
@@ -524,12 +540,17 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 
 	for i := range events {
 		event := events[i]
-		rRule, err := event.GetRRule()
+		rRule, err := event.GetRRuleWithTimezone(timezone)
 		if err != nil {
 			return err
 		}
 
-		baseStart := rRule.OrigOptions.Dtstart.In(time.UTC)
+		// Work in the schedule's own zone: Postgres saves start_dt and end_dt as
+		// the date in a time's own zone, and a cancel may be saved in UTC or
+		// local time. An evening session's UTC date is the next day.
+		scheduleLocation := rRule.OrigOptions.Dtstart.Location()
+
+		baseStart := rRule.OrigOptions.Dtstart
 		if originalBaseStart.IsZero() || baseStart.Before(originalBaseStart) {
 			originalBaseStart = baseStart
 		}
@@ -559,7 +580,7 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 				continue
 			}
 
-			overrideDate := occurrences[0].In(time.UTC)
+			overrideDate := occurrences[0].In(scheduleLocation)
 			if override.IsCancelled {
 				cancelledDates[overrideDate.Format("2006-01-02")] = true
 				continue
@@ -572,7 +593,7 @@ func (db *DB) syncClassDateBoundaries(trans *gorm.DB, classID uint) error {
 		}
 
 		for _, occurrence := range baseOccurrences {
-			if !cancelledDates[occurrence.Format("2006-01-02")] {
+			if !cancelledDates[occurrence.In(scheduleLocation).Format("2006-01-02")] {
 				allDates = append(allDates, occurrence)
 			}
 		}

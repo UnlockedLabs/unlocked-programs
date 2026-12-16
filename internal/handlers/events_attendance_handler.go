@@ -42,6 +42,7 @@ func (srv *server) handleAddAttendanceForEvent(w http.ResponseWriter, r *http.Re
 	endOfToday := time.Date(now.Year(), now.Month(), now.Day(), 23, 59, 59, 999999999, time.Local)
 
 	args := getQueryContext(r)
+	loc := locationOrUTC(args.Timezone)
 	overrides, err := srv.store.GetProgramClassEventOverrides(&args, []uint{uint(eventID)}...)
 	if err != nil {
 		return newDatabaseServiceError(err)
@@ -86,7 +87,7 @@ func (srv *server) handleAddAttendanceForEvent(w http.ResponseWriter, r *http.Re
 		if parsed.After(endOfToday) {
 			return writeJsonResponse(w, http.StatusUnprocessableEntity, "attempted attendance date in future")
 		}
-		if isDateCancelled(overrides, attendances[i].Date) {
+		if isDateCancelled(overrides, attendances[i].Date, loc) {
 			return writeJsonResponse(w, http.StatusConflict, "cannot record attendance for cancelled class date")
 		}
 
@@ -95,7 +96,7 @@ func (srv *server) handleAddAttendanceForEvent(w http.ResponseWriter, r *http.Re
 			log.warnf("user %d is not enrolled in class %d", attendances[i].UserID, classId)
 		}
 		attendances[i].EventID = uint(eventID)
-		overrideForDate := findOverrideForDate(overrides, attendances[i].Date)
+		overrideForDate := findOverrideForDate(overrides, attendances[i].Date, loc)
 		scheduledMinutes := deriveScheduledMinutes(event, overrideForDate)
 		if err := applyTimeTracking(&attendances[i], scheduledMinutes); err != nil {
 			return err
@@ -177,7 +178,7 @@ func (srv *server) handleDeleteAttendee(w http.ResponseWriter, r *http.Request, 
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
-	if isDateCancelled(overrides, date) {
+	if isDateCancelled(overrides, date, locationOrUTC(args.Timezone)) {
 		return writeJsonResponse(w, http.StatusConflict, "cannot delete attendance for cancelled class date")
 	}
 
@@ -229,7 +230,7 @@ func (srv *server) handleGetEventAttendance(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		return newDatabaseServiceError(err)
 	}
-	if isDateCancelled(overrides, date) { //check overrides for cancelled date
+	if isDateCancelled(overrides, date, locationOrUTC(args.Timezone)) { //check overrides for cancelled date
 		return writePaginatedResponse(w, http.StatusConflict, []models.EnrollmentAttendance{}, args.IntoMeta())
 	}
 
@@ -240,7 +241,10 @@ func (srv *server) handleGetEventAttendance(w http.ResponseWriter, r *http.Reque
 	return writePaginatedResponse(w, http.StatusOK, combined, args.IntoMeta())
 }
 
-func isDateCancelled(overrides []models.ProgramClassEventOverride, eventDate string) bool {
+// isDateCancelled reports whether eventDate, a day in loc, is cancelled. An
+// override's date is read in loc, as the calendar reads it: an override saved
+// in UTC has the next day's date for an evening session.
+func isDateCancelled(overrides []models.ProgramClassEventOverride, eventDate string, loc *time.Location) bool {
 	formatPattern := "2006-01-02"
 	evtDate, err := time.Parse(formatPattern, eventDate) ///making sure the date is good
 	if err != nil {
@@ -256,7 +260,7 @@ func isDateCancelled(overrides []models.ProgramClassEventOverride, eventDate str
 		if len(rRule.All()) == 0 {
 			continue
 		}
-		overrideDate := rRule.All()[0].Format(formatPattern)
+		overrideDate := rRule.All()[0].In(loc).Format(formatPattern)
 
 		if overrideDate == evtDate.Format(formatPattern) {
 			if override.IsCancelled {
@@ -278,7 +282,7 @@ func isDateCancelled(overrides []models.ProgramClassEventOverride, eventDate str
 			if len(rRule.All()) == 0 {
 				continue
 			}
-			overrideDate := rRule.All()[0].Format(formatPattern)
+			overrideDate := rRule.All()[0].In(loc).Format(formatPattern)
 			if overrideDate == evtDate.Format(formatPattern) && !override.IsCancelled { //is it rescheduled on the same date??
 				return false
 			}
@@ -288,13 +292,13 @@ func isDateCancelled(overrides []models.ProgramClassEventOverride, eventDate str
 	return false
 }
 
-func findOverrideForDate(overrides []models.ProgramClassEventOverride, eventDate string) *models.ProgramClassEventOverride {
+func findOverrideForDate(overrides []models.ProgramClassEventOverride, eventDate string, loc *time.Location) *models.ProgramClassEventOverride {
 	for i := range overrides {
 		rRule, err := rrule.StrToRRule(overrides[i].OverrideRrule)
 		if err != nil || len(rRule.All()) == 0 {
 			continue
 		}
-		if rRule.All()[0].Format("2006-01-02") == eventDate {
+		if rRule.All()[0].In(loc).Format("2006-01-02") == eventDate {
 			return &overrides[i]
 		}
 	}

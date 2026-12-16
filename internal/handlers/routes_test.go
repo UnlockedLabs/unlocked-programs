@@ -870,6 +870,557 @@ func TestUpdateClassesBody(t *testing.T) {
 	}
 }
 
+// bulkCancelTest is a route test on seedPrograms' world, ready for bulk
+// cancels. In it, class 1 meets Mondays at 9 from January 5 to February 23,
+// taught by w.instructor, with January 12 already cancelled.
+type bulkCancelTest struct {
+	ts      *httptest.Server
+	client  *http.Client
+	srv     *server
+	w       programsWorld
+	chicago *time.Location
+}
+
+// newBulkCancelTest also adds the unique index bulk cancel's insert names in
+// its ON CONFLICT, which Postgres has from core's migrations but the test
+// schema lacks.
+func newBulkCancelTest(t *testing.T) *bulkCancelTest {
+	t.Helper()
+	ts, client, srv, lms := newRouteTest(t)
+	w := seedPrograms(t, srv.store, lms)
+	require.NoError(t, srv.store.Exec(`CREATE UNIQUE INDEX unique_event_id_rrule_idx
+		ON program_class_event_overrides (event_id, override_rrule) WHERE deleted_at IS NULL`).Error)
+	chicago, err := time.LoadLocation("America/Chicago")
+	require.NoError(t, err)
+	return &bulkCancelTest{ts: ts, client: client, srv: srv, w: w, chicago: chicago}
+}
+
+// addEvent adds a schedule to class 1.
+func (bt *bulkCancelTest) addEvent(t *testing.T, id, instructorID uint, rule string) {
+	t.Helper()
+	now := time.Now()
+	require.NoError(t, bt.srv.store.Exec(`INSERT INTO program_class_events (id, cohort_id, duration, recurrence_rule, room_id, instructor_id, is_cancelled, created_at, updated_at)
+		VALUES (?, 1, '1h', ?, 2, ?, false, ?, ?)`, id, rule, instructorID, now, now).Error)
+}
+
+// changeSession changes one of class 1's sessions the way the Sessions tab
+// does.
+func (bt *bulkCancelTest) changeSession(t *testing.T, eventID uint, change map[string]any) {
+	t.Helper()
+	resp := call(t, bt.ts, bt.client, bt.w.claims(bt.w.facAdmin), http.MethodPatch,
+		fmt.Sprintf("/api/program-classes/1/events/%d", eventID), change)
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+}
+
+// previewDates is the session dates the bulk cancel preview lists for
+// w.instructor on date.
+func (bt *bulkCancelTest) previewDates(t *testing.T, date string) []string {
+	t.Helper()
+	resp := call(t, bt.ts, bt.client, bt.w.claims(bt.w.facAdmin), http.MethodGet,
+		fmt.Sprintf("/api/instructors/%d/classes?start_date=%s&end_date=%s", bt.w.instructor.ID, date, date), nil)
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+	var preview struct {
+		Data []models.InstructorClassData `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(resp.body), &preview), resp.body)
+	var dates []string
+	for _, class := range preview.Data {
+		dates = append(dates, class.SessionDates...)
+	}
+	return dates
+}
+
+// bulkCancel cancels w.instructor's sessions from startDate to endDate, as the
+// North facility admin.
+func (bt *bulkCancelTest) bulkCancel(t *testing.T, startDate, endDate string) models.BulkCancelSessionsResponse {
+	t.Helper()
+	resp := call(t, bt.ts, bt.client, bt.w.claims(bt.w.facAdmin), http.MethodPost, "/api/program-classes/bulk-cancel",
+		map[string]any{"instructorId": bt.w.instructor.ID, "startDate": startDate, "endDate": endDate, "reason": "Instructor unavailable"})
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+	var body struct {
+		Data models.BulkCancelSessionsResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(resp.body), &body), resp.body)
+	return body.Data
+}
+
+// calendar is class 1's sessions on date as the admin calendar shows them,
+// each as "15:04 instructor|facadmin|none live|cancelled".
+func (bt *bulkCancelTest) calendar(t *testing.T, date string) []string {
+	t.Helper()
+	resp := call(t, bt.ts, bt.client, bt.w.claims(bt.w.facAdmin), http.MethodGet,
+		"/api/admin-calendar?cohort_id=1&start_dt=2026-01-01&end_dt=2026-03-01", nil)
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+	var body struct {
+		Data []struct {
+			Start        time.Time `json:"start"`
+			InstructorID *uint     `json:"instructor_id"`
+			IsCancelled  bool      `json:"is_cancelled"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(resp.body), &body), resp.body)
+	names := map[uint]string{bt.w.instructor.ID: "instructor", bt.w.facAdmin.ID: "facadmin"}
+	var sessions []string
+	for _, session := range body.Data {
+		start := session.Start.In(bt.chicago)
+		if start.Format("2006-01-02") != date {
+			continue
+		}
+		who := "none"
+		if session.InstructorID != nil {
+			who = names[*session.InstructorID]
+		}
+		state := "live"
+		if session.IsCancelled {
+			state = "cancelled"
+		}
+		sessions = append(sessions, fmt.Sprintf("%s %s %s", start.Format("15:04"), who, state))
+	}
+	slices.Sort(sessions)
+	return sessions
+}
+
+// TestBulkCancelSessionsHistory checks that a bulk cancel logs each session it
+// cancels the way the Sessions tab does, dated in the caller's time zone, and
+// logs no change to the class's status.
+func TestBulkCancelSessionsHistory(t *testing.T) {
+	bt := newBulkCancelTest(t)
+	// A Wednesday evening session, which in UTC falls on Thursday.
+	bt.addEvent(t, 4, bt.w.instructor.ID, "DTSTART;TZID=America/Chicago:20260107T190000\nRRULE:FREQ=WEEKLY;BYDAY=WE;COUNT=8")
+
+	// The cases share one database, so each reads only the entries it added.
+	tests := []struct {
+		name      string
+		date      string
+		wantRrule string
+	}{
+		{"morning_session", "2026-01-19", "DTSTART;TZID=America/Chicago:20260119T090000\nRRULE:FREQ=DAILY;COUNT=1"},
+		{"evening_session", "2026-01-21", "DTSTART;TZID=America/Chicago:20260121T190000\nRRULE:FREQ=DAILY;COUNT=1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var lastID uint
+			require.NoError(t, bt.srv.store.Model(&models.ChangeLogEntry{}).Select("COALESCE(MAX(id), 0)").Scan(&lastID).Error)
+
+			bt.bulkCancel(t, tt.date, tt.date)
+
+			var logged []models.ChangeLogEntry
+			require.NoError(t, bt.srv.store.Where("id > ?", lastID).Find(&logged).Error)
+			require.Len(t, logged, 1, "change log entries")
+			require.Equal(t, models.TableNameCohort, logged[0].NameTable)
+			require.EqualValues(t, 1, logged[0].ParentRefID)
+			require.Equal(t, "event_cancelled", logged[0].FieldName)
+			require.Equal(t, models.StringPtr(""), logged[0].OldValue)
+			require.Equal(t, &tt.wantRrule, logged[0].NewValue)
+			require.Equal(t, bt.w.facAdmin.ID, logged[0].UserID)
+		})
+	}
+}
+
+// TestBulkCancelSessionsDays checks that the bulk cancel preview and the bulk
+// cancel take the range as the caller's local days, and find the sessions the
+// calendar shows on them, evening ones included.
+func TestBulkCancelSessionsDays(t *testing.T) {
+	bt := newBulkCancelTest(t)
+	instructor := bt.w.instructor.ID
+	// A Wednesday evening session, which in UTC falls on Thursday.
+	bt.addEvent(t, 4, instructor, "DTSTART;TZID=America/Chicago:20260107T190000\nRRULE:FREQ=WEEKLY;BYDAY=WE;COUNT=8")
+	// A Friday evening session as Reschedule series saves it: TZID=Local,
+	// meaning the caller's time zone, not the server's.
+	bt.addEvent(t, 5, instructor, "DTSTART;TZID=Local:20260109T190000\nRRULE:FREQ=WEEKLY;BYDAY=FR;COUNT=8")
+	// A Tuesday evening session saved in UTC, as older schedules are.
+	bt.addEvent(t, 6, instructor, "DTSTART:20260114T010000Z\nRRULE:FREQ=WEEKLY;BYDAY=WE;COUNT=8")
+	// Saturday mornings until January 31, which the calendar shows as the
+	// last session.
+	bt.addEvent(t, 7, instructor, "DTSTART;TZID=America/Chicago:20260110T090000\nRRULE:FREQ=WEEKLY;BYDAY=SA;UNTIL=20260131T000000Z")
+
+	// The cases share one database, so each picks a different day.
+	tests := []struct {
+		name string
+		date string
+		// want is the sessions cancelled, as local start times.
+		want []string
+	}{
+		{"morning_session", "2026-01-19", []string{"09:00"}},
+		{"evening_session", "2026-01-21", []string{"19:00"}},
+		{"day_after_evening_session", "2026-01-22", nil},
+		{"evening_session_saved_in_local_time", "2026-01-23", []string{"19:00"}},
+		{"evening_session_saved_in_utc", "2026-01-27", []string{"19:00"}},
+		{"session_on_until_date", "2026-01-31", []string{"09:00"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var wantDates, wantCancelled []string
+			for _, start := range tt.want {
+				wantDates = append(wantDates, tt.date)
+				wantCancelled = append(wantCancelled, start+" instructor cancelled")
+			}
+			require.Equal(t, wantDates, bt.previewDates(t, tt.date), "preview")
+
+			bt.bulkCancel(t, tt.date, tt.date)
+
+			require.Equal(t, wantCancelled, bt.calendar(t, tt.date), "calendar")
+			require.Empty(t, bt.previewDates(t, tt.date), "preview after the cancel")
+		})
+	}
+}
+
+// TestBulkCancelSessionsCalendarSessions checks that the bulk cancel preview
+// and the bulk cancel take the sessions the calendar shows the instructor
+// teaching: with a room change, covering for someone, or moved into the
+// range, but not covered by a substitute, on someone else's schedule, or in a
+// class the Sessions tab can't change.
+func TestBulkCancelSessionsCalendarSessions(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, bt *bulkCancelTest)
+		date  string
+		// wantPreview is the dates the preview lists, and wantCalendar the
+		// sessions the calendar shows after the bulk cancel.
+		wantPreview  []string
+		wantCalendar []string
+	}{
+		{
+			name: "room_change",
+			setup: func(t *testing.T, bt *bulkCancelTest) {
+				bt.changeSession(t, 1, map[string]any{"date": "2026-01-19", "room_id": 2})
+			},
+			date:         "2026-01-19",
+			wantPreview:  []string{"2026-01-19"},
+			wantCalendar: []string{"09:00 instructor cancelled"},
+		},
+		{
+			// The calendar lists a changed session whatever the range.
+			name: "room_change_on_another_day",
+			setup: func(t *testing.T, bt *bulkCancelTest) {
+				bt.changeSession(t, 1, map[string]any{"date": "2026-01-26", "room_id": 2})
+			},
+			date:         "2026-01-19",
+			wantPreview:  []string{"2026-01-19"},
+			wantCalendar: []string{"09:00 instructor cancelled"},
+		},
+		{
+			name: "covered_by_a_substitute",
+			setup: func(t *testing.T, bt *bulkCancelTest) {
+				bt.changeSession(t, 1, map[string]any{"date": "2026-01-19", "instructor_id": bt.w.facAdmin.ID})
+			},
+			date:         "2026-01-19",
+			wantPreview:  nil,
+			wantCalendar: []string{"09:00 facadmin live"},
+		},
+		{
+			// In a class that isn't otherwise the instructor's.
+			name: "covering_for_someone",
+			setup: func(t *testing.T, bt *bulkCancelTest) {
+				require.NoError(t, bt.srv.store.Exec(`UPDATE program_class_events SET instructor_id = ? WHERE id = 1`, bt.w.facAdmin.ID).Error)
+				bt.changeSession(t, 1, map[string]any{"date": "2026-01-19", "instructor_id": bt.w.instructor.ID})
+			},
+			date:        "2026-01-19",
+			wantPreview: []string{"2026-01-19"},
+			// A cancelled session shows its schedule's instructor.
+			wantCalendar: []string{"09:00 facadmin cancelled"},
+		},
+		{
+			name: "moved_into_the_range",
+			setup: func(t *testing.T, bt *bulkCancelTest) {
+				bt.changeSession(t, 1, map[string]any{"date": "2026-01-19", "new_date": "2026-01-21", "new_start_time": "15:00", "new_end_time": "16:00"})
+			},
+			date:         "2026-01-21",
+			wantPreview:  []string{"2026-01-21"},
+			wantCalendar: []string{"15:00 instructor cancelled"},
+		},
+		{
+			name: "someone_elses_schedule",
+			setup: func(t *testing.T, bt *bulkCancelTest) {
+				bt.addEvent(t, 8, bt.w.facAdmin.ID, "DTSTART;TZID=America/Chicago:20260105T130000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=8")
+			},
+			date:         "2026-01-19",
+			wantPreview:  []string{"2026-01-19"},
+			wantCalendar: []string{"09:00 instructor cancelled", "13:00 facadmin live"},
+		},
+		{
+			name: "completed_class",
+			setup: func(t *testing.T, bt *bulkCancelTest) {
+				require.NoError(t, bt.srv.store.Exec(`UPDATE program_class_cohorts SET status = 'Completed' WHERE id = 1`).Error)
+			},
+			date:         "2026-01-19",
+			wantPreview:  nil,
+			wantCalendar: []string{"09:00 instructor live"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bt := newBulkCancelTest(t)
+			tt.setup(t, bt)
+
+			require.Equal(t, tt.wantPreview, bt.previewDates(t, tt.date), "preview")
+			bt.bulkCancel(t, tt.date, tt.date)
+			require.Equal(t, tt.wantCalendar, bt.calendar(t, tt.date), "calendar")
+		})
+	}
+}
+
+// TestBulkCancelSessionsSkipsCancelled checks that a bulk cancel skips a
+// session that is already cancelled, by the Sessions tab or by an earlier bulk
+// cancel, rather than cancelling it a second time.
+func TestBulkCancelSessionsSkipsCancelled(t *testing.T) {
+	bt := newBulkCancelTest(t)
+
+	tests := []struct {
+		name        string
+		date        string
+		cancelFirst bool
+	}{
+		// seedPrograms cancels January 12 the way the Sessions tab does.
+		{"cancelled_from_sessions_tab", "2026-01-12", false},
+		{"cancelled_by_bulk_cancel", "2026-01-19", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.cancelFirst {
+				bt.bulkCancel(t, tt.date, tt.date)
+			}
+			var before, after int64
+			require.NoError(t, bt.srv.store.Model(&models.ProgramClassEventOverride{}).Count(&before).Error)
+
+			got := bt.bulkCancel(t, tt.date, tt.date)
+
+			require.Zero(t, got.SessionCount)
+			require.Equal(t, 1, got.AlreadyCancelledCount)
+			require.NoError(t, bt.srv.store.Model(&models.ProgramClassEventOverride{}).Count(&after).Error)
+			require.Equal(t, before, after, "overrides")
+		})
+	}
+}
+
+// TestBulkCancelSessionsCleanup checks that a bulk cancel keeps the cancelled
+// sessions' attendance (EN-378) and moves the class's end date to its last
+// remaining session, as the Sessions tab does.
+func TestBulkCancelSessionsCleanup(t *testing.T) {
+	bt := newBulkCancelTest(t)
+
+	attendance := func(date string) int64 {
+		var count int64
+		require.NoError(t, bt.srv.store.Model(&models.ProgramClassEventAttendance{}).Where("event_id = 1 AND date = ?", date).Count(&count).Error)
+		return count
+	}
+	// Class 1 has attendance for January 5 and 19.
+	before := attendance("2026-01-19")
+	require.NotZero(t, before)
+
+	bt.bulkCancel(t, "2026-01-19", "2026-02-23")
+
+	require.Equal(t, before, attendance("2026-01-19"), "attendance on a cancelled date")
+	require.EqualValues(t, 2, attendance("2026-01-05"))
+
+	var class models.ProgramClassCohort
+	require.NoError(t, bt.srv.store.First(&class, 1).Error)
+	require.NotNil(t, class.EndDt)
+	require.True(t, class.EndDt.Equal(time.Date(2026, 1, 5, 9, 0, 0, 0, bt.chicago)), "end date %s", class.EndDt)
+}
+
+// TestBulkCancelSessionsAttendanceDate checks that attendance is refused on
+// the day of an evening session bulk cancel cancelled, and still taken on the
+// next day's live session. Older bulk cancels saved the session in UTC, whose
+// date is the next day, so the check reads those in the caller's time zone.
+func TestBulkCancelSessionsAttendanceDate(t *testing.T) {
+	tests := []struct {
+		name   string
+		cancel func(t *testing.T, bt *bulkCancelTest)
+	}{
+		{"bulk_cancel", func(t *testing.T, bt *bulkCancelTest) {
+			bt.bulkCancel(t, "2026-01-21", "2026-01-21")
+
+			var rule string
+			require.NoError(t, bt.srv.store.Model(&models.ProgramClassEventOverride{}).
+				Where("event_id = 4 AND is_cancelled = ?", true).Select("override_rrule").Scan(&rule).Error)
+			require.Equal(t, "DTSTART;TZID=America/Chicago:20260121T190000\nRRULE:FREQ=DAILY;COUNT=1", rule, "saved as the Sessions tab saves it")
+		}},
+		{"older_bulk_cancel_saved_in_utc", func(t *testing.T, bt *bulkCancelTest) {
+			require.NoError(t, bt.srv.store.Create(&models.ProgramClassEventOverride{
+				EventID:       4,
+				OverrideRrule: "DTSTART:20260122T010000Z\nRRULE:FREQ=DAILY;COUNT=1",
+				Duration:      "1h",
+				IsCancelled:   true,
+				Reason:        models.StringPtr("Instructor unavailable"),
+			}).Error)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bt := newBulkCancelTest(t)
+			// Wednesday and Thursday evenings. In UTC, Wednesday's falls on Thursday.
+			bt.addEvent(t, 4, bt.w.instructor.ID, "DTSTART;TZID=America/Chicago:20260107T190000\nRRULE:FREQ=WEEKLY;BYDAY=WE,TH;COUNT=16")
+
+			tt.cancel(t, bt)
+
+			attend := func(date string) routeResponse {
+				return call(t, bt.ts, bt.client, bt.w.claims(bt.w.facAdmin), http.MethodPost, "/api/program-classes/1/events/4/attendance",
+					[]map[string]any{{"user_id": bt.w.resident.ID, "date": date, "attendance_status": "present"}})
+			}
+			resp := attend("2026-01-21")
+			require.Equal(t, http.StatusConflict, resp.status, "cancelled Wednesday: %s", resp.body)
+			resp = attend("2026-01-22")
+			require.Equal(t, http.StatusOK, resp.status, "live Thursday: %s", resp.body)
+		})
+	}
+}
+
+// TestRestoreSessionAttendance checks the attendance left after a session's
+// change is undone from the Sessions tab. Restoring a cancelled session keeps
+// it: bulk cancel keeps attendance (EN-378). Removing another change clears
+// the session's own day, read in the facility's time zone, even when the
+// change was saved in UTC, whose date is the next day for an evening session.
+func TestRestoreSessionAttendance(t *testing.T) {
+	// Wednesday and Thursday evenings. In UTC, Wednesday's falls on Thursday.
+	const evenings = "DTSTART;TZID=America/Chicago:20260107T190000\nRRULE:FREQ=WEEKLY;BYDAY=WE,TH;COUNT=16"
+	attend := func(t *testing.T, bt *bulkCancelTest, eventID uint, date string) {
+		t.Helper()
+		resp := call(t, bt.ts, bt.client, bt.w.claims(bt.w.facAdmin), http.MethodPost, fmt.Sprintf("/api/program-classes/1/events/%d/attendance", eventID),
+			[]map[string]any{{"user_id": bt.w.resident.ID, "date": date, "attendance_status": "present"}})
+		require.Equal(t, http.StatusOK, resp.status, resp.body)
+	}
+	save := func(t *testing.T, bt *bulkCancelTest, override models.ProgramClassEventOverride) uint {
+		t.Helper()
+		require.NoError(t, bt.srv.store.Create(&override).Error)
+		return override.ID
+	}
+
+	tests := []struct {
+		name string
+		// setup changes a session of eventID and returns the override to remove.
+		setup   func(t *testing.T, bt *bulkCancelTest) uint
+		eventID uint
+		// want is the attendance records on each date afterwards.
+		want map[string]int64
+	}{
+		{"restore_bulk_cancelled_session", func(t *testing.T, bt *bulkCancelTest) uint {
+			// seedPrograms records attendance for January 19.
+			bt.bulkCancel(t, "2026-01-19", "2026-01-19")
+			var id uint
+			require.NoError(t, bt.srv.store.Model(&models.ProgramClassEventOverride{}).
+				Where("event_id = 1 AND override_rrule = ?", "DTSTART;TZID=America/Chicago:20260119T090000\nRRULE:FREQ=DAILY;COUNT=1").
+				Select("id").Scan(&id).Error)
+			require.NotZero(t, id)
+			return id
+		}, 1, map[string]int64{"2026-01-19": 1}},
+		{"restore_older_bulk_cancel_saved_in_utc", func(t *testing.T, bt *bulkCancelTest) uint {
+			bt.addEvent(t, 4, bt.w.instructor.ID, evenings)
+			id := save(t, bt, models.ProgramClassEventOverride{EventID: 4, OverrideRrule: "DTSTART:20260122T010000Z\nRRULE:FREQ=DAILY;COUNT=1",
+				Duration: "1h", IsCancelled: true, Reason: models.StringPtr("Instructor unavailable")})
+			attend(t, bt, 4, "2026-01-22")
+			return id
+		}, 4, map[string]int64{"2026-01-22": 1}},
+		{
+			// Restoring it undoes the move too, so January 21 has no session.
+			"restore_bulk_cancelled_moved_session", func(t *testing.T, bt *bulkCancelTest) uint {
+				bt.changeSession(t, 1, map[string]any{"date": "2026-01-19", "new_date": "2026-01-21", "new_start_time": "15:00", "new_end_time": "16:00"})
+				attend(t, bt, 1, "2026-01-21")
+				bt.bulkCancel(t, "2026-01-21", "2026-01-21")
+				var id uint
+				require.NoError(t, bt.srv.store.Model(&models.ProgramClassEventOverride{}).
+					Where("event_id = 1 AND linked_override_event_id IS NOT NULL AND is_cancelled = ?", true).Select("id").Scan(&id).Error)
+				require.NotZero(t, id)
+				return id
+			}, 1, map[string]int64{"2026-01-21": 0},
+		},
+		{"remove_room_change_saved_in_utc", func(t *testing.T, bt *bulkCancelTest) uint {
+			bt.addEvent(t, 4, bt.w.instructor.ID, evenings)
+			id := save(t, bt, models.ProgramClassEventOverride{EventID: 4, OverrideRrule: "DTSTART:20260122T010000Z\nRRULE:FREQ=DAILY;COUNT=1",
+				Duration: "1h", RoomID: models.UintPtr(2)})
+			attend(t, bt, 4, "2026-01-21")
+			attend(t, bt, 4, "2026-01-22")
+			return id
+		}, 4, map[string]int64{"2026-01-21": 0, "2026-01-22": 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bt := newBulkCancelTest(t)
+			overrideID := tt.setup(t, bt)
+
+			resp := call(t, bt.ts, bt.client, bt.w.claims(bt.w.facAdmin), http.MethodDelete, fmt.Sprintf("/api/program-classes/1/events/%d", overrideID), nil)
+			require.Equal(t, http.StatusNoContent, resp.status, resp.body)
+
+			for date, want := range tt.want {
+				var count int64
+				require.NoError(t, bt.srv.store.Model(&models.ProgramClassEventAttendance{}).Where("event_id = ? AND date = ?", tt.eventID, date).Count(&count).Error)
+				require.Equal(t, want, count, "attendance on %s", date)
+			}
+		})
+	}
+}
+
+// TestEveningSessionClassDates checks that changing a class's sessions sets
+// its start and end dates to the days of its first and last sessions in the
+// schedule's time zone, when they are in the evening, whose UTC date is the
+// next day. Postgres keeps only the date of the time in its own zone, so the
+// test reads the dates the same way.
+func TestEveningSessionClassDates(t *testing.T) {
+	const (
+		chicagoRule = "DTSTART;TZID=America/Chicago:20260105T190000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=8"
+		// As Reschedule series saves it: TZID=Local, meaning the caller's time
+		// zone, not the server's.
+		localRule = "DTSTART;TZID=Local:20260105T190000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=8"
+	)
+	tests := []struct {
+		name      string
+		rule      string
+		change    func(t *testing.T, bt *bulkCancelTest)
+		wantStart string
+		wantEnd   string
+	}{
+		{"cancel_last_from_sessions_tab", chicagoRule, func(t *testing.T, bt *bulkCancelTest) {
+			bt.changeSession(t, 1, map[string]any{"date": "2026-02-23", "is_cancelled": true, "reason": "Instructor unavailable"})
+		}, "2026-01-05", "2026-02-16"},
+		{"cancel_last_by_bulk_cancel", chicagoRule, func(t *testing.T, bt *bulkCancelTest) {
+			bt.bulkCancel(t, "2026-02-23", "2026-02-23")
+		}, "2026-01-05", "2026-02-16"},
+		{"cancel_last_saved_in_local_time", localRule, func(t *testing.T, bt *bulkCancelTest) {
+			bt.bulkCancel(t, "2026-02-23", "2026-02-23")
+		}, "2026-01-05", "2026-02-16"},
+		{"move_last_to_a_later_evening", chicagoRule, func(t *testing.T, bt *bulkCancelTest) {
+			bt.changeSession(t, 1, map[string]any{"date": "2026-02-23", "new_date": "2026-02-24", "new_start_time": "19:00", "new_end_time": "20:00"})
+		}, "2026-01-05", "2026-02-24"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bt := newBulkCancelTest(t)
+			require.NoError(t, bt.srv.store.Exec(`UPDATE program_class_events SET recurrence_rule = ? WHERE id = 1`, tt.rule).Error)
+
+			tt.change(t, bt)
+
+			var class models.ProgramClassCohort
+			require.NoError(t, bt.srv.store.First(&class, 1).Error)
+			require.NotNil(t, class.EndDt)
+			require.Equal(t, tt.wantStart, class.StartDt.Format("2006-01-02"), "start date")
+			require.Equal(t, tt.wantEnd, class.EndDt.Format("2006-01-02"), "end date")
+		})
+	}
+}
+
+// TestClassDatesEastOfUTC checks that cancelling a class's last session moves
+// its end date back to the first when the schedule is east of UTC and the
+// first session starts before midnight UTC on its date. Postgres reads start_dt
+// back as midnight UTC, so the test saves it that way.
+func TestClassDatesEastOfUTC(t *testing.T) {
+	bt := newBulkCancelTest(t)
+	// Mondays at 00:30 in Tokyo, which in UTC is Sunday afternoon.
+	require.NoError(t, bt.srv.store.Exec(`UPDATE program_class_events SET recurrence_rule = ? WHERE id = 1`,
+		"DTSTART;TZID=Asia/Tokyo:20260119T003000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=2").Error)
+	require.NoError(t, bt.srv.store.Exec(`UPDATE program_class_cohorts SET start_dt = '2026-01-19', end_dt = '2026-01-26' WHERE id = 1`).Error)
+
+	tokyo := bt.w.claims(bt.w.facAdmin)
+	tokyo.TimeZone = "Asia/Tokyo"
+	resp := call(t, bt.ts, bt.client, tokyo, http.MethodPatch, "/api/program-classes/1/events/1",
+		map[string]any{"date": "2026-01-26", "is_cancelled": true, "reason": "Instructor unavailable"})
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+
+	var class models.ProgramClassCohort
+	require.NoError(t, bt.srv.store.First(&class, 1).Error)
+	require.NotNil(t, class.EndDt)
+	require.Equal(t, "2026-01-19", class.EndDt.Format("2006-01-02"), "end date")
+}
+
 // The class-enrollments DELETE route is gone. It deleted the enrollment whose
 // own id matched the class id in the path, whatever class that enrollment was
 // in: here enrollment 2, which is in class 1.

@@ -182,8 +182,10 @@ type ProgramClassEventOverride struct {
 
 func (ProgramClassEventOverride) TableName() string { return "program_class_event_overrides" }
 
-// format argument will take a string in the format of "2006-01-02", "1/02/2006", ect
-func (pce *ProgramClassEventOverride) GetFormattedOverrideDate(format string) (*string, error) {
+// GetFormattedOverrideDate is the override's date in loc, formatted with
+// format, such as "2006-01-02" or "1/02/2006". An override saved in UTC has
+// the next day's date for an evening session.
+func (pce *ProgramClassEventOverride) GetFormattedOverrideDate(format string, loc *time.Location) (*string, error) {
 	rRule, err := rrule.StrToRRule(pce.OverrideRrule)
 	if err != nil {
 		return nil, err
@@ -191,7 +193,7 @@ func (pce *ProgramClassEventOverride) GetFormattedOverrideDate(format string) (*
 	if len(rRule.All()) < 1 {
 		return nil, errors.New("cancelled override rule does not contain a date instance")
 	}
-	cancelledDate := rRule.All()[0]
+	cancelledDate := rRule.All()[0].In(loc)
 	cancelledDateStr := cancelledDate.Format(format)
 	return StringPtr(cancelledDateStr), nil
 }
