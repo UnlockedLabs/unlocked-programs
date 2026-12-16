@@ -78,11 +78,12 @@ type ProgramCostReport struct {
 // facilities; empty, it covers all of them.
 //
 // A facility's record is one row. A statewide record is a row for each
-// facility in the export that offers the program or used its seats, with that
-// facility's share, as the program's view at the facility shows it. While no
-// seat has been used, there is nothing to split it by, so it is one row with
-// the whole record. A facility offering a program that no record of any period
-// covers is listed without cost, unless the program is archived.
+// facility in the export that offers the program, used its seats or had a
+// resident complete it, with that facility's share, as the program's view at
+// the facility shows it. While no seat has been used, there is nothing to
+// split it by, so it is one row with the whole record. A facility offering a
+// program that no record of any period covers is listed without cost, unless
+// the program is archived.
 func BuildProgramCostReport(programs []CostReportProgram, offers []CostReportOffer, costs []ProgramCostView, facilities []uint, today time.Time, usage CostUsage) ProgramCostReport {
 	today = DateOf(today)
 	report := ProgramCostReport{AsOf: today, Rows: []ProgramCostReportRow{}, WithoutCost: []CostReportGap{}}
@@ -149,7 +150,7 @@ func BuildProgramCostReport(programs []CostReportProgram, offers []CostReportOff
 			shareAt[id] = name
 		}
 		for _, s := range m.FacilityShares {
-			if s.SeatDaysUsed > 0 && inExport(s.FacilityID) {
+			if (s.SeatDaysUsed > 0 || s.Completions > 0) && inExport(s.FacilityID) {
 				shareAt[s.FacilityID] = s.FacilityName
 			}
 		}

@@ -2,7 +2,9 @@ package models
 
 import (
 	"fmt"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -217,4 +219,51 @@ func TestBuildProgramCostReport(t *testing.T) {
 	empty := BuildProgramCostReport(nil, nil, nil, nil, w.today, w.usage)
 	assert.NotNil(t, empty.Rows)
 	assert.NotNil(t, empty.WithoutCost)
+}
+
+// East's class ended before record 1's period, but a resident completed it
+// there in the period. East no longer offers the program, and still has its 0
+// share, so the shares' completions add up to the record's.
+func TestBuildProgramCostReportCompletionOnly(t *testing.T) {
+	w := newCostReportWorld(t)
+	dec1, dec31 := w.date("2025-12-01"), w.date("2025-12-31")
+	enrolled := w.date("2026-01-01").Add(18 * time.Hour)  // noon in Chicago
+	completed := w.date("2026-01-05").Add(18 * time.Hour) // noon in Chicago
+	usage := NewCostUsage(
+		append(slices.Clone(w.classes), CostClass{ID: 4, ProgramID: w.program, FacilityID: w.east, FacilityName: "East",
+			Timezone: "America/Chicago", Capacity: 10, StartDate: dec1, EndDate: &dec31}),
+		[]CostEnrollment{
+			{UserID: 1, CohortID: 1, Status: Enrolled, EnrolledAt: &enrolled},
+			{UserID: 5, CohortID: 4, Status: EnrollmentCompleted, EnrolledAt: &dec1, EndedAt: &completed},
+		},
+	)
+	offers := []CostReportOffer{{ProgramID: 1, FacilityID: w.north, FacilityName: "North"}}
+	costs := w.costs[:1]
+
+	for _, tt := range []struct {
+		name       string
+		facilities []uint
+		rows       []string
+	}{
+		{name: "every facility", rows: []string{"Adult Literacy|share|East|0|1", "Adult Literacy|share|North|100000|1"}},
+		{name: "only East", facilities: []uint{w.east}, rows: []string{"Adult Literacy|share|East|0|1"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := BuildProgramCostReport(w.programs, offers, costs, tt.facilities, w.today, usage)
+			assert.Equal(t, tt.rows, costReportRows(r))
+		})
+	}
+
+	r := BuildProgramCostReport(w.programs, offers, costs, nil, w.today, usage)
+	completions := 0
+	for _, row := range r.Rows {
+		completions += row.Figures.Completions
+	}
+	classes, enrollments := usage.For(costs[0].ProgramCost)
+	m := CalculateCostMetrics(costs[0].ProgramCost, w.today, classes, enrollments)
+	assert.Equal(t, 1, m.Completions)
+	assert.Equal(t, m.Completions, completions)
+	east := r.Rows[0]
+	assert.Equal(t, 1, east.Figures.Completions)
+	assert.Equal(t, cents(0), east.Figures.CostPerCompletionCents)
 }
