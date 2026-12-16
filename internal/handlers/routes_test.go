@@ -1191,21 +1191,24 @@ func TestBulkCancelSessionsSkipsCancelled(t *testing.T) {
 	}
 }
 
-// TestBulkCancelSessionsCleanup checks that a bulk cancel cleans up as the
-// Sessions tab does: it deletes the cancelled sessions' attendance and moves
-// the class's end date to its last remaining session.
+// TestBulkCancelSessionsCleanup checks that a bulk cancel keeps the cancelled
+// sessions' attendance (EN-378) and moves the class's end date to its last
+// remaining session, as the Sessions tab does.
 func TestBulkCancelSessionsCleanup(t *testing.T) {
 	bt := newBulkCancelTest(t)
-
-	// Class 1 has attendance for January 5 and 19.
-	bt.bulkCancel(t, "2026-01-19", "2026-02-23")
 
 	attendance := func(date string) int64 {
 		var count int64
 		require.NoError(t, bt.srv.store.Model(&models.ProgramClassEventAttendance{}).Where("event_id = 1 AND date = ?", date).Count(&count).Error)
 		return count
 	}
-	require.Zero(t, attendance("2026-01-19"))
+	// Class 1 has attendance for January 5 and 19.
+	before := attendance("2026-01-19")
+	require.NotZero(t, before)
+
+	bt.bulkCancel(t, "2026-01-19", "2026-02-23")
+
+	require.Equal(t, before, attendance("2026-01-19"), "attendance on a cancelled date")
 	require.EqualValues(t, 2, attendance("2026-01-05"))
 
 	var class models.ProgramClassCohort
@@ -1259,6 +1262,34 @@ func TestBulkCancelSessionsAttendanceDate(t *testing.T) {
 			require.Equal(t, http.StatusOK, resp.status, "live Thursday: %s", resp.body)
 		})
 	}
+}
+
+// TestRestoreOlderBulkCancel checks that restoring an evening session that an
+// older bulk cancel saved in UTC, whose date is the next day, keeps the next
+// day's attendance.
+func TestRestoreOlderBulkCancel(t *testing.T) {
+	bt := newBulkCancelTest(t)
+	// Wednesday and Thursday evenings, with Wednesday January 21 cancelled.
+	bt.addEvent(t, 4, bt.w.instructor.ID, "DTSTART;TZID=America/Chicago:20260107T190000\nRRULE:FREQ=WEEKLY;BYDAY=WE,TH;COUNT=16")
+	override := models.ProgramClassEventOverride{
+		EventID:       4,
+		OverrideRrule: "DTSTART:20260122T010000Z\nRRULE:FREQ=DAILY;COUNT=1",
+		Duration:      "1h",
+		IsCancelled:   true,
+		Reason:        models.StringPtr("Instructor unavailable"),
+	}
+	require.NoError(t, bt.srv.store.Create(&override).Error)
+	claims := bt.w.claims(bt.w.facAdmin)
+	resp := call(t, bt.ts, bt.client, claims, http.MethodPost, "/api/program-classes/1/events/4/attendance",
+		[]map[string]any{{"user_id": bt.w.resident.ID, "date": "2026-01-22", "attendance_status": "present"}})
+	require.Equal(t, http.StatusOK, resp.status, resp.body)
+
+	resp = call(t, bt.ts, bt.client, claims, http.MethodDelete, fmt.Sprintf("/api/program-classes/1/events/%d", override.ID), nil)
+	require.Equal(t, http.StatusNoContent, resp.status, resp.body)
+
+	var count int64
+	require.NoError(t, bt.srv.store.Model(&models.ProgramClassEventAttendance{}).Where("event_id = 4 AND date = ?", "2026-01-22").Count(&count).Error)
+	require.EqualValues(t, 1, count, "Thursday's attendance")
 }
 
 // TestEveningSessionClassDates checks that changing a class's sessions sets

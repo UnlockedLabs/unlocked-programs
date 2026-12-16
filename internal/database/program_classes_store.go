@@ -838,15 +838,8 @@ func (db *DB) BulkCancelSessions(ctx *models.QueryContext, req *models.BulkCance
 		}
 	}
 
-	// Clean up as the Sessions tab does: a cancelled session keeps no
-	// attendance, and each class's dates follow its remaining sessions.
-	for _, session := range cancelled {
-		sessionDate := session.StartTime.In(userLocation).Format("2006-01-02")
-		if err := deleteEventAttedanceByDate(tx, session.ID, sessionDate); err != nil {
-			tx.Rollback()
-			return nil, err
-		}
-	}
+	// Each class's dates follow its remaining sessions, as after a Sessions tab
+	// change. Unlike the Sessions tab, bulk cancel keeps attendance (EN-378).
 	for _, classID := range classIDs {
 		if err := db.syncClassDateBoundaries(tx, classID, ctx.Timezone); err != nil {
 			tx.Rollback()

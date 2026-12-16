@@ -242,6 +242,10 @@ func (db *DB) UncancelOverride(ctx *models.QueryContext, overrideID uint) error 
 // Soft deletes ProgramClassEventOverride by its ID, removes any associated attendance records, and logs the change.
 // If the ProgramClassEventOverride to be deleted has an exiting LinkedOverrideEventID (rescheduled event) that ProgramClassEventOverride is deleted
 func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classID int, undoAppliedFuture bool) error {
+	loc, err := time.LoadLocation(args.Timezone)
+	if err != nil {
+		return NewDBError(err, "failed to load timezone")
+	}
 	trans := db.WithContext(args.Ctx).Begin()
 	if trans.Error != nil {
 		return NewDBError(trans.Error, "unable to start the database transaction")
@@ -252,7 +256,6 @@ func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classI
 		eventDate      *string
 		eventIDs       = make([]uint, 0, 1)
 		override       models.ProgramClassEventOverride
-		err            error
 	)
 
 	if err := trans.Model(&models.ProgramClassEventOverride{}).Where("id = ?", eventID).Find(&override).Error; err != nil {
@@ -304,7 +307,7 @@ func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classI
 		}
 	}
 
-	eventDate, err = override.GetFormattedOverrideDate("2006-01-02")
+	eventDate, err = override.GetFormattedOverrideDate("2006-01-02", loc)
 	if err != nil {
 		trans.Rollback()
 		return NewDBError(err, "unable to parse override date")
@@ -343,6 +346,10 @@ func (db *DB) DeleteOverrideEvent(args *models.QueryContext, eventID int, classI
 // - Deletes attendance records for events that have been rescheduled or cancelled.
 // - Logs a single change
 func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*models.ProgramClassEventOverride) error {
+	loc, err := time.LoadLocation(ctx.Timezone)
+	if err != nil {
+		return NewDBError(err, "failed to load timezone")
+	}
 	trans := db.WithContext(ctx.Ctx).Begin() //only need to pass context here, it will be used/shared within the transaction
 	if trans.Error != nil {
 		return NewDBError(trans.Error, "unable to start the database transaction")
@@ -351,7 +358,6 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 	var (
 		changeLogEntry   *models.ChangeLogEntry
 		eventDate        *string
-		err              error
 		linkedOverrideID *uint
 		isOverrideUpdate bool
 	)
@@ -437,7 +443,7 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 		if !overrideEvent.IsCancelled && overrideEvent.InstructorID != nil {
 			var instructor models.User
 			if err := trans.Select("name_first", "name_last").First(&instructor, *overrideEvent.InstructorID).Error; err == nil {
-				eventDate, _ := overrideEvent.GetFormattedOverrideDate("1/02/2006")
+				eventDate, _ := overrideEvent.GetFormattedOverrideDate("1/02/2006", loc)
 				summary := instructor.NameFirst + " " + instructor.NameLast + " on " + *eventDate
 				changeLogEntry.FieldName = "event_substitute_instructor"
 				changeLogEntry.ParentRefID = overrideEvent.CohortID
@@ -447,7 +453,7 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 		if !overrideEvent.IsCancelled && overrideEvent.RoomID != nil && len(overrideEvents) == 1 {
 			var room models.Room
 			if err := trans.Select("name").First(&room, *overrideEvent.RoomID).Error; err == nil {
-				eventDate, _ := overrideEvent.GetFormattedOverrideDate("1/02/2006")
+				eventDate, _ := overrideEvent.GetFormattedOverrideDate("1/02/2006", loc)
 				summary := room.Name + " on " + *eventDate
 				changeLogEntry.FieldName = "event_room_changed"
 				changeLogEntry.ParentRefID = overrideEvent.CohortID
@@ -455,7 +461,7 @@ func (db *DB) CreateOverrideEvents(ctx *models.QueryContext, overrideEvents []*m
 			}
 		}
 		if overrideEvent.IsCancelled || isOverrideUpdate { //delete attendance
-			eventDate, err = overrideEvent.GetFormattedOverrideDate("2006-01-02")
+			eventDate, err = overrideEvent.GetFormattedOverrideDate("2006-01-02", loc)
 			if err != nil {
 				trans.Rollback()
 				return NewDBError(err, "unable to parse override date")
