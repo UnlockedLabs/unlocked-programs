@@ -799,7 +799,7 @@ func TestProgramCostsExport(t *testing.T) {
 	dept := w.claims(w.deptAdmin)
 	chicago, err := time.LoadLocation("America/Chicago")
 	require.NoError(t, err)
-	asOf := models.DateIn(time.Now(), chicago).Format(models.CostDateFormat)
+	today := func() string { return models.DateIn(time.Now(), chicago).Format(models.CostDateFormat) }
 
 	for _, c := range []struct {
 		program uint
@@ -831,10 +831,16 @@ func TestProgramCostsExport(t *testing.T) {
 		return rows
 	}
 
+	before := today()
 	rows := csvRows(export(dept, map[string]any{}))
+	after := today()
 	require.Equal(t, []string{"Program Name", "Program Type", "Funding Type", "Facility", "Pricing Method", "Period Start", "Period End",
 		"Total Cost", "Cost to Date", "Avg Utilization (Period)", "Unused Spend", "Participants Served", "Completions",
 		"Cost per Participant Served", "Cost per Completion", "As Of"}, rows[0])
+	// The export reads the date itself, so a run crossing midnight in Chicago
+	// has either day.
+	asOf := rows[1][15]
+	require.Contains(t, []string{before, after}, asOf)
 	require.Equal(t, [][]string{
 		{"Adult Literacy", "Educational", "Federal Grants", "North (statewide share)", "Bulk", "2026-04-01", "2026-04-10",
 			"$8", "$8", "22%", "$6", "3", "0", "$3", "", asOf},
