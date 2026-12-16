@@ -216,15 +216,8 @@ func claimsFrom(r *http.Request) *identity.Claims {
 // gets the ?facility_id they're viewing, or 0 (statewide) when none is
 // selected; an institution admin is always pinned to their own facility.
 func getQueryContext(r *http.Request) models.QueryContext {
-	var userID uint
 	claims := claimsFrom(r)
 	facilityID := requestFacilityID(r, claims)
-	u, err := strconv.Atoi(r.URL.Query().Get("user_id"))
-	if err != nil {
-		userID = claims.UserID
-	} else {
-		userID = uint(u)
-	}
 	page, perPage := getPaginationInfo(r)
 	orderBy := strings.ToLower(r.URL.Query().Get("order_by"))
 	order := strings.ToLower(r.URL.Query().Get("order"))
@@ -241,7 +234,7 @@ func getQueryContext(r *http.Request) models.QueryContext {
 		Page:               page,
 		PerPage:            perPage,
 		FacilityID:         facilityID,
-		UserID:             userID,
+		UserID:             claims.UserID,
 		OrderBy:            orderBy,
 		Order:              order,
 		IsAdmin:            claims.IsAdmin(),
