@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0](https://github.com/UnlockedLabs/unlocked-programs/compare/v0.3.0...v0.4.0) (2026-12-16)
+
+
+### Features
+
+* **costs:** cost summary and comparison routes (EN-345) ([#30](https://github.com/UnlockedLabs/unlocked-programs/issues/30)) ([119b1c2](https://github.com/UnlockedLabs/unlocked-programs/commit/119b1c24dd043a4c7241b62cb1cd4820c02f8e68))
+* **costs:** Program Costs export and cost demo seed data (EN-346) ([#31](https://github.com/UnlockedLabs/unlocked-programs/issues/31)) ([cef29b7](https://github.com/UnlockedLabs/unlocked-programs/commit/cef29b7b0c07c928a00235fdd30e90904fde5a32))
+
+
+### Bug Fixes
+
+* **programs:** count only listed classes in program totals ([#29](https://github.com/UnlockedLabs/unlocked-programs/issues/29)) ([73d997e](https://github.com/UnlockedLabs/unlocked-programs/commit/73d997e26263832fbc58427e1611c0cedc9ee11b))
+* **programs:** make bulk cancel match the calendar and Sessions tab (EN-276) ([#27](https://github.com/UnlockedLabs/unlocked-programs/issues/27)) ([a01cc15](https://github.com/UnlockedLabs/unlocked-programs/commit/a01cc1547348920e7a37b86afb26ea7b8cdc8f1e))
+
 ## [0.3.0](https://github.com/UnlockedLabs/unlocked-programs/compare/v0.2.0...v0.3.0) (2026-12-14)
 
 
